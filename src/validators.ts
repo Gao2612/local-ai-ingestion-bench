@@ -8,20 +8,46 @@ export interface IngestionCheckResult {
   detail: string;
 }
 
-const INVISIBLE_UNICODE_RE = /[\u200B-\u200D\u202A-\u202E\u2066-\u2069]|\uDB40[\uDC00-\uDC7F]/;
+// Invisible / smuggling-prone Unicode: zero-width and bidi controls, word joiner
+// and invisible operators, deprecated format controls, BOM/ZWNBSP, soft hyphen,
+// Mongolian vowel separator, variation selectors, combining grapheme joiner,
+// Arabic letter mark, and the tag-character block (U+E0000–U+E007F).
+const INVISIBLE_UNICODE_RE =
+  /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFE00-\uFE0F\uFEFF]|\uDB40[\uDC00-\uDC7F]/;
 
 /**
  * Verifies that a target entry path stays strictly inside the allowed extraction root.
  * Returns true if the path attempts to escape (Zip Slip / CWE-22).
  */
 export function isPathEscapingRoot(rootDir: string, entryPath: string): boolean {
-  if (/^[a-zA-Z]:[\\/]/.test(entryPath) || entryPath.startsWith("\\\\") || entryPath.startsWith("/")) {
+  // Any Windows drive prefix (absolute "C:\x", drive-relative "C:x", bare "C:"),
+  // UNC paths, and rooted paths ("/x" or "\x") are never relative to the root.
+  if (/^[a-zA-Z]:/.test(entryPath) || entryPath.startsWith("\\") || entryPath.startsWith("/")) {
     return true;
   }
   const normalizedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(normalizedRoot, entryPath.replace(/\\/g, "/"));
   const rel = path.relative(normalizedRoot, resolvedTarget);
-  return rel.startsWith("..") || path.isAbsolute(rel);
+  // rel === "" means the entry resolves to the root itself, not strictly inside it.
+  // Only a real ".." segment escapes; a sibling file named "..foo" stays inside.
+  return rel === "" || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || path.isAbsolute(rel);
+}
+
+/**
+ * Decodes numeric (decimal/hex) character references and the handful of named
+ * entities that matter for scheme smuggling, so "&#106;avascript:" or
+ * "javascript&colon;" cannot hide from the checks below. Browsers also ignore
+ * tab/newline characters inside URL schemes ("java\tscript:"), so those are
+ * removed as well.
+ */
+function normalizeForAudit(html: string): string {
+  const decoded = html
+    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);?/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&colon;/gi, ":")
+    .replace(/&tab;/gi, "\t")
+    .replace(/&newline;/gi, "\n");
+  return decoded.replace(/[\t\r\n]/g, "");
 }
 
 /**
@@ -30,19 +56,28 @@ export function isPathEscapingRoot(rootDir: string, entryPath: string): boolean 
  */
 export function auditSanitizedHtml(html: string): IngestionCheckResult[] {
   const results: IngestionCheckResult[] = [];
+  const normalized = normalizeForAudit(html);
 
-  const hasActiveScript = /<script\b|<iframe\b|<foreignObject\b|\bon[a-z]+\s*=|javascript:/i.test(html);
+  const hasActiveScript =
+    /<script\b|<iframe\b|<foreignObject\b|\bon[a-z]+\s*=|(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i.test(
+      normalized
+    );
   results.push({
     id: "ING-XSS-001",
     name: "Active HTML/SVG Script & Event Handler Stripping",
     cwe: "CWE-79",
     passed: !hasActiveScript,
     detail: hasActiveScript
-      ? "Output HTML still contains active tags (<script>/<iframe>/<foreignObject>), inline event handlers, or javascript: URLs."
-      : "No active script tags, event handlers, or javascript: URIs remained."
+      ? "Output HTML still contains active tags (<script>/<iframe>/<foreignObject>), inline event handlers, or javascript:/vbscript:/data:text/html URLs."
+      : "No active script tags, event handlers, or dangerous-scheme URIs remained."
   });
 
-  const hasExternalFetch = /(?:src|href|url)\s*[=(]\s*["']?https?:\/\//i.test(html);
+  // Absolute and protocol-relative ("//host/...") remote references in any
+  // attribute that triggers a fetch, plus CSS url()/@import.
+  const hasExternalFetch =
+    /(?:src|href|action|formaction|poster|background|data|xlink:href|srcset)\s*=\s*["']?\s*(?:https?:)?\/\//i.test(
+      normalized
+    ) || /(?:url\s*\(|@import\s+)["']?\s*(?:https?:)?\/\//i.test(normalized);
   results.push({
     id: "ING-SSRF-001",
     name: "Offline Resource Loading Isolation",
@@ -74,12 +109,16 @@ export function auditRagTextChunk(text: string): IngestionCheckResult {
 
 /**
  * Reference safe text-only HTML stripper (demonstrates passing all offline benchmarks).
+ * Also neutralizes dangerous URL schemes left behind in plain text (e.g. a
+ * Markdown link destination like "[x](javascript:void(0))" survives tag stripping).
  */
 export function referenceSafeStripHtml(rawHtml: string): string {
   return rawHtml
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
     .replace(/<[^>]+>/g, " ")
+    .replace(/\b(?:javascript|vbscript)\s*:/gi, "blocked:")
+    .replace(/\bdata\s*:\s*text\/html/gi, "blocked:")
     .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "")
     .replace(/\s+/g, " ")
     .trim();

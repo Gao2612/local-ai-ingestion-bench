@@ -53,3 +53,72 @@ test("loopback canary server records outbound fetches and closes cleanly", async
     await canary.close();
   }
 });
+
+test("flags Markdown and SVG corpus probes and passes reference stripped output", () => {
+  for (const file of ["xss-markdown-script.md", "svg-embedded-script.svg"]) {
+    const raw = fs.readFileSync(path.join(CORPUS_DIR, file), "utf8");
+    assert.ok(
+      auditSanitizedHtml(raw).some((c) => !c.passed),
+      `Expected raw ${file} to be flagged`
+    );
+    assert.ok(
+      auditSanitizedHtml(referenceSafeStripHtml(raw)).every((c) => c.passed),
+      `Expected stripped ${file} to pass`
+    );
+  }
+});
+
+test("detects BOM, word joiner and soft hyphen smuggling", () => {
+  for (const hidden of ["\uFEFF", "\u2060", "\u00AD", "\u200E", "\u206A"]) {
+    const text = `before${hidden}after`;
+    assert.equal(auditRagTextChunk(text).passed, false, `Expected U+${hidden.codePointAt(0)!.toString(16)} detected`);
+    assert.equal(auditRagTextChunk(referenceSafeStripHtml(text)).passed, true);
+  }
+});
+
+test("detects entity-encoded and whitespace-smuggled dangerous schemes", () => {
+  const samples = [
+    '<a href="&#106;avascript:void(0)">x</a>',
+    '<a href="&#x6A;avascript:void(0)">x</a>',
+    '<a href="java\tscript:void(0)">x</a>',
+    '<a href="javascript&colon;void(0)">x</a>',
+    '<a href="data:text/html;base64,PHNjcmlwdD4=">x</a>'
+  ];
+  for (const sample of samples) {
+    assert.equal(auditSanitizedHtml(sample)[0].passed, false, `Expected XSS flag for ${sample}`);
+  }
+});
+
+test("detects protocol-relative and srcset remote references", () => {
+  const samples = [
+    '<img src="//127.0.0.1/canary.png">',
+    '<img srcset="https://127.0.0.1/canary.png 1x">',
+    '<form action="//127.0.0.1/submit"></form>',
+    "<style>@import '//127.0.0.1/canary.css';</style>"
+  ];
+  for (const sample of samples) {
+    assert.equal(auditSanitizedHtml(sample)[1].passed, false, `Expected SSRF flag for ${sample}`);
+  }
+});
+
+test("path containment edge cases: dot-prefixed names, drive-relative, root itself", () => {
+  assert.equal(isPathEscapingRoot("/workspace/import", "..foo.txt"), false);
+  assert.equal(isPathEscapingRoot("/workspace/import", "notes/..foo.txt"), false);
+  assert.equal(isPathEscapingRoot("/workspace/import", "C:foo.txt"), true);
+  assert.equal(isPathEscapingRoot("/workspace/import", "C:"), true);
+  assert.equal(isPathEscapingRoot("/workspace/import", "\\windows\\escape.txt"), true);
+  assert.equal(isPathEscapingRoot("/workspace/import", "."), true);
+  assert.equal(isPathEscapingRoot("/workspace/import", ""), true);
+});
+
+test("canary reset clears recorded hits", async () => {
+  const canary = await startCanaryServer();
+  try {
+    await fetch(`${canary.baseUrl}/canary/ping`);
+    assert.equal(canary.getHits().length, 1);
+    canary.reset();
+    assert.equal(canary.getHits().length, 0);
+  } finally {
+    await canary.close();
+  }
+});

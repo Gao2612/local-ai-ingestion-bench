@@ -24,6 +24,20 @@ npm test
 npm run bench:demo
 ```
 
+## 用法
+
+```bash
+# 自检：每个 corpus 探针必须原始状态被标记、参考清洗后干净；
+# Canary 检查带阳性对照（会抓取引用资源的朴素导入器必须触发回环 Canary）。
+node dist/cli.js --self-test
+
+# 启动回环 Canary，把你的导入器指向探针 URL。
+node dist/cli.js --canary
+
+# 审计你的导入器/渲染器对某个 corpus 探针的输出。
+node dist/cli.js --audit path/to/importer-output.html
+```
+
 ## 配套项目
 - [`mcp-desktop-guard`](https://github.com/Gao2612/mcp-desktop-guard) — 面向 Electron AI 桌面端、MCP Server 与 AI Agent 供应链的静态安全审计工具。
 

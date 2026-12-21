@@ -24,6 +24,21 @@ npm test
 npm run bench:demo
 ```
 
+## Usage
+
+```bash
+# Self-test: every corpus probe must be flagged raw and clean after reference
+# stripping; the canary check includes a positive control (a naive importer
+# that fetches referenced resources must trip the loopback canary).
+node dist/cli.js --self-test
+
+# Start the loopback canary and point your importer at the probe URLs.
+node dist/cli.js --canary
+
+# Audit output produced by your importer/renderer for a corpus probe.
+node dist/cli.js --audit path/to/importer-output.html
+```
+
 ## Companion Project
 - [`mcp-desktop-guard`](https://github.com/Gao2612/mcp-desktop-guard) — Defensive static security auditor for Electron-based AI desktop clients, MCP servers, and AI agent supply chains.
 
