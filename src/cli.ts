@@ -11,7 +11,7 @@ import {
   type IngestionCheckResult
 } from "./validators.js";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
 

@@ -101,6 +101,34 @@ test("detects protocol-relative and srcset remote references", () => {
   }
 });
 
+test("detects meta-refresh, later srcset candidates, backslash and ping remote references", () => {
+  const samples = [
+    '<meta http-equiv="refresh" content="0; url=https://127.0.0.1/canary">',
+    "<meta content='0;url=//127.0.0.1/canary' http-equiv='refresh'>",
+    '<img srcset="local.png 1x, https://127.0.0.1/canary.png 2x">',
+    String.raw`<img src="\\127.0.0.1\canary.png">`,
+    String.raw`<img src="https:\\127.0.0.1\canary.png">`,
+    '<style>.x{background:url( "https://127.0.0.1/canary.png")}</style>',
+    '<a href="local.html" ping="https://127.0.0.1/canary">x</a>'
+  ];
+  for (const sample of samples) {
+    assert.equal(auditSanitizedHtml(sample)[1].passed, false, `Expected SSRF flag for ${sample}`);
+  }
+});
+
+test("does not flag local references or URL-less meta refresh as external fetch", () => {
+  const samples = [
+    '<img src="local.png">',
+    '<img srcset="local.png 1x, other.png 2x">',
+    '<meta http-equiv="refresh" content="5">',
+    '<meta http-equiv="refresh" content="0; url=local.html">',
+    '<a href="local.html">x</a>'
+  ];
+  for (const sample of samples) {
+    assert.equal(auditSanitizedHtml(sample)[1].passed, true, `Expected no SSRF flag for ${sample}`);
+  }
+});
+
 test("path containment edge cases: dot-prefixed names, drive-relative, root itself", () => {
   assert.equal(isPathEscapingRoot("/workspace/import", "..foo.txt"), false);
   assert.equal(isPathEscapingRoot("/workspace/import", "notes/..foo.txt"), false);

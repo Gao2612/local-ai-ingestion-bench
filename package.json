@@ -1,6 +1,6 @@
 {
   "name": "local-ai-ingestion-bench",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Defensive canary benchmark suite for testing local AI document/RAG ingestion pipelines against offline-to-online SSRF, rendering XSS, hidden Unicode smuggling, and archive path traversal.",
   "type": "module",
   "bin": {

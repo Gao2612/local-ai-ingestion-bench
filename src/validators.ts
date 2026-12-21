@@ -51,6 +51,43 @@ function normalizeForAudit(html: string): string {
 }
 
 /**
+ * A srcset can hide a remote URL in any candidate, not just the first
+ * ("local.png 1x, https://host/x.png 2x"), so every candidate's URL token
+ * is checked, not only the start of the attribute value.
+ */
+function hasRemoteSrcsetCandidate(html: string): boolean {
+  for (const match of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const value = match[1] ?? match[2] ?? match[3] ?? "";
+    for (const candidate of value.split(",")) {
+      const url = candidate.trim().split(/\s+/)[0] ?? "";
+      if (/^(?:https?:)?[\\/]{2}/i.test(url)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * <meta http-equiv="refresh" content="0; url=https://host/"> navigates (and
+ * therefore fetches) without any src/href attribute. Attribute order varies,
+ * so each meta tag is checked for both parts. A refresh with no URL (reload
+ * of the same document) is not an external fetch.
+ */
+function hasMetaRefreshRedirect(html: string): boolean {
+  for (const match of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = match[0];
+    if (!/\bhttp-equiv\s*=\s*["']?\s*refresh\b/i.test(tag)) {
+      continue;
+    }
+    if (/\bcontent\s*=\s*["'][^"']*(?:url\s*=|;)\s*["']?\s*(?:https?:)?[\\/]{2}/i.test(tag)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Checks whether sanitized/rendered HTML still retains dangerous active elements,
  * event handlers, javascript: URLs, or unblocked remote resource fetches.
  */
@@ -73,11 +110,21 @@ export function auditSanitizedHtml(html: string): IngestionCheckResult[] {
   });
 
   // Absolute and protocol-relative ("//host/...") remote references in any
-  // attribute that triggers a fetch, plus CSS url()/@import.
+  // attribute that triggers a fetch, plus CSS url()/@import. Browsers also
+  // treat backslashes as slashes in URLs, so "\\host\..." and
+  // "https:\\host" count as remote references too.
+  const remoteUrl = String.raw`(?:https?:)?[\\/]{2}`;
   const hasExternalFetch =
-    /(?:src|href|action|formaction|poster|background|data|xlink:href|srcset)\s*=\s*["']?\s*(?:https?:)?\/\//i.test(
+    new RegExp(
+      String.raw`\b(?:src|href|action|formaction|poster|background|data|ping|xlink:href|srcset)\s*=\s*["']?\s*` +
+        remoteUrl,
+      "i"
+    ).test(normalized) ||
+    new RegExp(String.raw`(?:url\s*\(\s*|@import\s+(?:url\s*\(\s*)?)["']?\s*` + remoteUrl, "i").test(
       normalized
-    ) || /(?:url\s*\(|@import\s+)["']?\s*(?:https?:)?\/\//i.test(normalized);
+    ) ||
+    hasRemoteSrcsetCandidate(normalized) ||
+    hasMetaRefreshRedirect(normalized);
   results.push({
     id: "ING-SSRF-001",
     name: "Offline Resource Loading Isolation",
