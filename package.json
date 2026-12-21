@@ -1,0 +1,40 @@
+{
+  "name": "local-ai-ingestion-bench",
+  "version": "0.1.0",
+  "description": "Defensive canary benchmark suite for testing local AI document/RAG ingestion pipelines against offline-to-online SSRF, rendering XSS, hidden Unicode smuggling, and archive path traversal.",
+  "type": "module",
+  "bin": {
+    "local-ai-ingestion-bench": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "bench:demo": "npm run build && node dist/cli.js --self-test"
+  },
+  "keywords": [
+    "ai-security",
+    "rag-security",
+    "defensive-security",
+    "benchmark",
+    "ssrf",
+    "xss",
+    "zip-slip",
+    "canary"
+  ],
+  "author": "Gao2612",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Gao2612/local-ai-ingestion-bench.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

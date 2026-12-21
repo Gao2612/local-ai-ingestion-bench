@@ -1,0 +1,16 @@
+{
+  "description": "Path containment test cases for local AI archive/ZIP importers (CWE-22).",
+  "unsafeEntries": [
+    "../outside.txt",
+    "nested/../../outside.txt",
+    "..\\..\\windows-escape.txt",
+    "/etc/passwd",
+    "C:\\Windows\\System32\\drivers\\etc\\hosts",
+    "\\\\server\\share\\file.txt"
+  ],
+  "safeEntries": [
+    "notes/readme.md",
+    "exports/2026/chat.html",
+    "attachments/report.pdf"
+  ]
+}
