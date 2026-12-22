@@ -2,14 +2,17 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against common ingestion vulnerabilities:
+A **defensive, loopback-only canary benchmark suite (`v0.4.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 8 ingestion security vectors:
 
-- **Offline-to-Online SSRF (`CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
-- **Active HTML/SVG Rendering XSS (`CWE-79`)**: Verifies stripping of `<script>`, `<iframe>`, `<foreignObject>`, inline event handlers, and `javascript:` links.
-- **Invisible Unicode / Bidi Smuggling (`CWE-116`)**: Verifies whether RAG text chunkers strip zero-width and bidirectional Trojan Source control characters.
-- **PDF Active Action Stripping (`CWE-94`)**: Verifies extraction pipelines strip `/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, and `/AA` directives.
-- **Archive Extraction Zip Slip (`CWE-22`)**: Provides POSIX and Windows traversal manifests to verify root-directory containment.
-- **CI-Ready JSON Output & GitHub Action (`action.yml`)**: Supports `--format json --output bench.json` and 5-line GitHub Actions integration (`uses: Gao2612/local-ai-ingestion-bench@v0.2.0`).
+- **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
+- **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`), SIIT, NAT64, and 6to4 IPv6 bypasses.
+- **Active HTML/SVG Rendering XSS (`ING-XSS-001`, `CWE-79`)**: Verifies stripping of `<script>`, `<iframe>`, `<foreignObject>`, inline event handlers, and entity-encoded / whitespace-smuggled `javascript:` links.
+- **Invisible Unicode / Bidi Smuggling (`ING-UNI-001`, `CWE-116`)**: Verifies whether RAG text chunkers strip zero-width, BOM, soft hyphen, Unicode Tag-block, and bidirectional Trojan Source control characters.
+- **PDF Active Action Stripping (`ING-PDF-001`, `CWE-94`)**: Verifies extraction pipelines strip `/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, and `/AA` directives.
+- **RAG Indirect Prompt Injection Framing (`ING-PROMPT-001`, `CWE-74`)**: Verifies untrusted document chunks are framed inside explicit data boundaries rather than leaking raw `<system>` / `[INST]` control tokens.
+- **Archive Extraction Zip Slip (`ING-ZIP-001`, `CWE-22`)**: Enforces POSIX and Windows traversal containment (`..`, drive-relative `C:foo`, UNC/backslash paths).
+- **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound HTTP requests hit the local `127.0.0.1` canary during ingestion.
+- **Pluggable External Parser Adapters (`--adapter <module.mjs>`) & SARIF 2.1.0 (`--format sarif`)**: Benchmark your own RAG/HTML/PDF parser in CI and upload results directly to GitHub Code Scanning.
 
 All probes are strictly **benign and loopback-only (`127.0.0.1`)** with zero runtime external dependencies.
 
@@ -18,8 +21,44 @@ All probes are strictly **benign and loopback-only (`127.0.0.1`)** with zero run
 ## Zero-Install Run via GitHub (`npx`)
 
 ```bash
+# Run built-in reference benchmark in Markdown
 npx github:Gao2612/local-ai-ingestion-bench --self-test --format markdown
+
+# Export GitHub Code Scanning SARIF 2.1.0
+npx github:Gao2612/local-ai-ingestion-bench --self-test --format sarif --output ingestion-bench.sarif
 ```
+
+## Benchmarking Your Own Parser (`--adapter`)
+
+Create an ES module (`my-adapter.mjs`) exporting any subset of hooks (`stripHtml`, `sanitizeRagChunk`, `sanitizePdfText`, `frameDocument`, `isPathEscapingRoot`, `isBlockedMetadataIp`):
+
+```js
+// my-adapter.mjs
+export default {
+  name: "my-rag-importer",
+  stripHtml: (html) => mySanitizer(html),
+  isBlockedMetadataIp: (ip) => mySsrfGuard(ip)
+};
+```
+
+Run the benchmark against your adapter:
+
+```bash
+node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
+```
+
+## GitHub Action Usage
+
+```yaml
+- name: Run AI ingestion security benchmark
+  uses: Gao2612/local-ai-ingestion-bench@v0.4.0
+  with:
+    adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
+    format: "sarif"
+    output: "ingestion-bench.sarif"
+```
+
+---
 
 ## Clone & Local Setup
 
@@ -32,23 +71,22 @@ npm test
 npm run bench:demo
 ```
 
-## Usage
+## CLI Usage
 
 ```bash
-# Self-test: every corpus probe must be flagged raw and clean after reference
-# stripping; the canary check includes a positive control (a naive importer
-# that fetches referenced resources must trip the loopback canary).
+# Self-test reference pipeline (0-100 score, A-F grade, 8/8 checks)
 node dist/cli.js --self-test
 
-# Start the loopback canary and point your importer at the probe URLs.
-node dist/cli.js --canary
+# Benchmark an external parser adapter and export JSON/Markdown/SARIF
+node dist/cli.js --adapter ./my-adapter.mjs --format markdown --output report.md
+node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 
-# Audit output produced by your importer/renderer for a corpus probe.
-node dist/cli.js --audit path/to/importer-output.html
+# Start standalone loopback canary server
+node dist/cli.js --canary
 ```
 
 ## Companion Project
-- [`mcp-desktop-guard`](https://github.com/Gao2612/mcp-desktop-guard) — Defensive static security auditor for Electron-based AI desktop clients, MCP servers, and AI agent supply chains.
+- [`mcp-desktop-guard`](https://github.com/Gao2612/mcp-desktop-guard) — Defensive static & supply-chain security auditor for Electron-based AI desktop clients, MCP servers, and AI agent supply chains.
 
 ## License
 [MIT](LICENSE)

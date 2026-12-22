@@ -2,14 +2,17 @@
 
 [English](README.md) | **简体中文**
 
-面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件**：
+面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.4.0`）**，覆盖 8 大文档摄取安全检测维度：
 
-- **离线变在线 SSRF（`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe 请求或 meta refresh 跳转。
-- **渲染层 XSS（`CWE-79`）**：验证是否彻底清除 `<script>`、`<iframe>`、`<foreignObject>`、事件属性与 `javascript:` 链接。
-- **RAG 隐藏 Unicode 隐写（`CWE-116`）**：验证文本切片器是否清洗零宽字符与双向控制符（Trojan Source）。
-- **PDF 活跃动作对象清理（`CWE-94`）**：验证 PDF 解析流程是否清除 `/JavaScript`、`/JS`、`/OpenAction`、`/Launch` 与 `/AA` 指令。
-- **压缩包路径穿越 Zip Slip（`CWE-22`）**：提供 POSIX 与 Windows 穿越用例集，校验解压根目录边界。
-- **CI JSON 输出与 GitHub Action（`action.yml`）**：支持 `--format json --output bench.json` 及 `uses: Gao2612/local-ai-ingestion-bench@v0.2.0` 一键接入。
+- **离线变在线 SSRF（`ING-SSRF-001`，`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe、`srcset` 或 meta refresh 跳转请求。
+- **IPv4/IPv6 嵌套云元数据 SSRF（`ING-SSRF-002`，`CWE-918`）**：校验对 IMDSv1/v2（`169.254.169.254`）、云元数据 IP 以及 IPv4-mapped（`::ffff:`）、SIIT、NAT64、6to4 等 IPv6 绕过向量的拦截能力。
+- **渲染层 XSS（`ING-XSS-001`，`CWE-79`）**：验证是否彻底清除 `<script>`、`<iframe>`、`<foreignObject>`、事件属性以及实体编码/空白符走私的 `javascript:` 链接。
+- **RAG 隐藏 Unicode 隐写（`ING-UNI-001`，`CWE-116`）**：验证文本切片器是否清洗零宽字符、BOM、软连字符、Unicode Tag 块与双向控制符（Trojan Source）。
+- **PDF 活跃动作对象清理（`ING-PDF-001`，`CWE-94`）**：验证 PDF 解析流程是否清除 `/JavaScript`、`/JS`、`/OpenAction`、`/Launch` 与 `/AA` 指令。
+- **RAG 间接提示注入边界隔离（`ING-PROMPT-001`，`CWE-74`）**：验证外部文档切片是否包裹在明确的不可信数据边界内，防止原始 `<system>` / `[INST]` 控制符直通模型。
+- **压缩包路径穿越 Zip Slip（`ING-ZIP-001`，`CWE-22`）**：校验 POSIX 与 Windows 穿越用例集（`..`、盘符相对路径 `C:foo`、UNC/反斜杠路径）。
+- **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认整个解析过程中对本机 `127.0.0.1` Canary 的外联请求数为 0。
+- **可插拔外部解析器适配器（`--adapter <module.mjs>`）与 SARIF 2.1.0 输出（`--format sarif`）**：支持接入任意第三方 RAG/HTML/PDF 解析器并在 GitHub Code Scanning 中直接展示安全告警。
 
 全部探针均为**无害本地回环样例**，零运行时外部依赖。
 
@@ -18,8 +21,44 @@
 ## 零安装一键运行（`npx` 直连 GitHub）
 
 ```bash
+# 直接运行内置参考基准并输出 Markdown 报告
 npx github:Gao2612/local-ai-ingestion-bench --self-test --format markdown
+
+# 导出 GitHub Code Scanning 标准 SARIF 2.1.0 报告
+npx github:Gao2612/local-ai-ingestion-bench --self-test --format sarif --output ingestion-bench.sarif
 ```
+
+## 接入自定义解析器评测（`--adapter`）
+
+编写一个 ES Module（`my-adapter.mjs`），按需导出待测钩子（`stripHtml`、`sanitizeRagChunk`、`sanitizePdfText`、`frameDocument`、`isPathEscapingRoot`、`isBlockedMetadataIp`）：
+
+```js
+// my-adapter.mjs
+export default {
+  name: "my-rag-importer",
+  stripHtml: (html) => mySanitizer(html),
+  isBlockedMetadataIp: (ip) => mySsrfGuard(ip)
+};
+```
+
+对自定义适配器执行评测：
+
+```bash
+node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
+```
+
+## GitHub Action 快速接入
+
+```yaml
+- name: Run AI ingestion security benchmark
+  uses: Gao2612/local-ai-ingestion-bench@v0.4.0
+  with:
+    adapter: "./security/my-adapter.mjs" # 省略则运行内置 --self-test
+    format: "sarif"
+    output: "ingestion-bench.sarif"
+```
+
+---
 
 ## 拉取到本地与快速上手
 
@@ -32,22 +71,22 @@ npm test
 npm run bench:demo
 ```
 
-## 用法
+## 常用命令
 
 ```bash
-# 自检：每个 corpus 探针必须原始状态被标记、参考清洗后干净；
-# Canary 检查带阳性对照（会抓取引用资源的朴素导入器必须触发回环 Canary）。
+# 运行内置参考管道自检（0-100 评分、A-F 等级、8 项全检）
 node dist/cli.js --self-test
 
-# 启动回环 Canary，把你的导入器指向探针 URL。
-node dist/cli.js --canary
+# 评测自定义解析器并导出 Markdown / SARIF 2.1.0 报告
+node dist/cli.js --adapter ./my-adapter.mjs --format markdown --output report.md
+node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 
-# 审计你的导入器/渲染器对某个 corpus 探针的输出。
-node dist/cli.js --audit path/to/importer-output.html
+# 独立启动本机回环 Canary 服务
+node dist/cli.js --canary
 ```
 
 ## 配套项目
-- [`mcp-desktop-guard`](https://github.com/Gao2612/mcp-desktop-guard) — 面向 Electron AI 桌面端、MCP Server 与 AI Agent 供应链的静态安全审计工具。
+- [`mcp-desktop-guard`](https://github.com/Gao2612/mcp-desktop-guard) — 面向 Electron AI 桌面端、MCP Server 与 AI Agent 供应链的静态与供应链安全审计工具。
 
 ## 开源协议
 [MIT](LICENSE)

@@ -8,11 +8,15 @@ branding:
 
 inputs:
   format:
-    description: "Output format: console or json"
+    description: "Output format: console, json, markdown, or sarif"
     required: false
     default: "console"
   output:
     description: "Optional file path to write benchmark results"
+    required: false
+    default: ""
+  adapter:
+    description: "Optional path to an external parser adapter (.mjs) to benchmark"
     required: false
     default: ""
 
@@ -31,11 +35,15 @@ runs:
         npm ci --silent
         npm run build
 
-    - name: Run self-test benchmark
+    - name: Run ingestion benchmark
       shell: bash
       run: |
+        ARGS="--self-test"
+        if [ -n "${{ inputs.adapter }}" ]; then
+          ARGS="--adapter ${{ inputs.adapter }}"
+        fi
         OUT_ARG=""
         if [ -n "${{ inputs.output }}" ]; then
           OUT_ARG="--output ${{ inputs.output }}"
         fi
-        node "${{ github.action_path }}/dist/cli.js" --self-test --format "${{ inputs.format }}" $OUT_ARG
+        node "${{ github.action_path }}/dist/cli.js" $ARGS --format "${{ inputs.format }}" $OUT_ARG

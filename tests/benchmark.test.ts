@@ -183,3 +183,61 @@ test("canary reset clears recorded hits", async () => {
     await canary.close();
   }
 });
+
+import os from "node:os";
+import { formatSarif, loadAdapter, runBenchmark } from "../src/index.js";
+
+test("runBenchmark passes reference pipeline and formats valid SARIF 2.1.0", async () => {
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR });
+  assert.equal(payload.passed, true);
+  assert.equal(payload.score, 100);
+  assert.equal(payload.grade, "A");
+  assert.equal(payload.totalChecks, 8);
+
+  const sarif = JSON.parse(formatSarif(payload));
+  assert.equal(sarif.version, "2.1.0");
+  assert.equal(sarif.runs[0].tool.driver.rules.length, 8);
+  assert.equal(sarif.runs[0].results.length, 0);
+});
+
+test("runBenchmark flags intentionally weak external adapter and emits SARIF errors", async () => {
+  const payload = await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: {
+      name: "weak-demo-parser",
+      stripHtml: (raw) => raw,
+      isBlockedMetadataIp: () => false
+    }
+  });
+  assert.equal(payload.passed, false);
+  assert.ok(payload.score < 100);
+
+  const failedIds = payload.results.filter((r) => !r.passed).map((r) => r.id);
+  assert.ok(failedIds.includes("ING-XSS-001"));
+  assert.ok(failedIds.includes("ING-SSRF-001"));
+  assert.ok(failedIds.includes("ING-SSRF-002"));
+
+  const sarif = JSON.parse(formatSarif(payload));
+  assert.equal(sarif.runs[0].results.length, failedIds.length);
+  assert.equal(sarif.runs[0].results[0].level, "error");
+});
+
+test("loadAdapter dynamically imports an external .mjs parser module", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-adapter-"));
+  const adapterFile = path.join(tmpDir, "custom-adapter.mjs");
+  try {
+    fs.writeFileSync(
+      adapterFile,
+      `export default { name: "tmp-esm-adapter", stripHtml: (s) => s };\n`,
+      "utf8"
+    );
+    const loaded = await loadAdapter(adapterFile);
+    assert.equal(loaded.name, "tmp-esm-adapter");
+    assert.equal(typeof loaded.stripHtml, "function");
+    const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: loaded });
+    assert.equal(payload.target, "tmp-esm-adapter");
+    assert.equal(payload.passed, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
