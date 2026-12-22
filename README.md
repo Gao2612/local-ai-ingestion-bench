@@ -15,6 +15,12 @@ All probes are strictly **benign and loopback-only (`127.0.0.1`)** with zero run
 
 ---
 
+## Zero-Install Run via GitHub (`npx`)
+
+```bash
+npx github:Gao2612/local-ai-ingestion-bench --self-test --format markdown
+```
+
 ## Clone & Local Setup
 
 ```bash

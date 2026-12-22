@@ -15,6 +15,12 @@
 
 ---
 
+## 零安装一键运行（`npx` 直连 GitHub）
+
+```bash
+npx github:Gao2612/local-ai-ingestion-bench --self-test --format markdown
+```
+
 ## 拉取到本地与快速上手
 
 ```bash
