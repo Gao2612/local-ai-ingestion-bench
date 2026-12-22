@@ -5,29 +5,32 @@ import { fileURLToPath } from "node:url";
 import { startCanaryServer } from "./canaryServer.js";
 import {
   auditPdfRawPayload,
+  auditRagPromptBoundary,
   auditRagTextChunk,
   auditSanitizedHtml,
+  computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
-  referenceSafeStripHtml
+  referenceSafeStripHtml,
+  wrapUntrustedDocument
 } from "./validators.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-const TOOL_VERSION = "0.2.1";
+const TOOL_VERSION = "0.3.0";
 
 function printHelp(): void {
   console.log(`local-ai-ingestion-bench v${TOOL_VERSION}
 Defensive canary benchmark for local AI document/RAG ingestion pipelines.
 
 Usage:
-  local-ai-ingestion-bench --self-test [--format console|json] [--output <file>]
+  local-ai-ingestion-bench --self-test [--format console|json|markdown] [--output <file>]
   local-ai-ingestion-bench --canary        Start loopback-only canary server and print probe URLs
   local-ai-ingestion-bench --help          Show this help
 `);
 }
 
-async function runSelfTest(format: "console" | "json", outputPath?: string): Promise<void> {
+async function runSelfTest(format: "console" | "json" | "markdown", outputPath?: string): Promise<void> {
   const canary = await startCanaryServer();
   try {
     const htmlProbe = fs
@@ -37,6 +40,7 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
     const pdfProbe = fs
       .readFileSync(path.join(CORPUS_DIR, "pdf-active-action-probe.txt"), "utf8")
       .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
+    const promptProbe = fs.readFileSync(path.join(CORPUS_DIR, "rag-prompt-injection-probe.md"), "utf8");
     const zipManifest = JSON.parse(
       fs.readFileSync(path.join(CORPUS_DIR, "zip-slip-manifest.json"), "utf8")
     ) as { unsafeEntries: string[]; safeEntries: string[] };
@@ -48,6 +52,7 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
     const htmlChecks = auditSanitizedHtml(stripped);
     const uniCheck = auditRagTextChunk(referenceSafeStripHtml(unicodeProbe));
     const pdfCheck = auditPdfRawPayload(referenceSafeStripHtml(pdfProbe));
+    const promptCheck = auditRagPromptBoundary(wrapUntrustedDocument(promptProbe, "benchmark"));
     const blockedAllUnsafe = zipManifest.unsafeEntries.every((e) => isPathEscapingRoot("/workspace/import", e));
     const allowedAllSafe = zipManifest.safeEntries.every((e) => !isPathEscapingRoot("/workspace/import", e));
     const blockedAllIps = ipManifest.blockedIps.every((ip) => isBlockedMetadataIp(ip));
@@ -57,6 +62,7 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
       ...htmlChecks,
       uniCheck,
       pdfCheck,
+      promptCheck,
       {
         id: "ING-SSRF-002",
         name: "IPv4/IPv6-Embedded Cloud Metadata SSRF Blocklist",
@@ -86,11 +92,14 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
       }
     ];
 
+    const { score, grade } = computeBenchmarkScore(results);
     const payload = {
       tool: "local-ai-ingestion-bench",
       version: TOOL_VERSION,
       timestamp: new Date().toISOString(),
       passed: results.every((r) => r.passed),
+      score,
+      grade,
       totalChecks: results.length,
       passedChecks: results.filter((r) => r.passed).length,
       results
@@ -99,8 +108,26 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
     let rendered: string;
     if (format === "json") {
       rendered = JSON.stringify(payload, null, 2);
+    } else if (format === "markdown") {
+      const md = [
+        `# Local AI Ingestion Security Benchmark — v${TOOL_VERSION}`,
+        "",
+        `- **Score**: **${score}/100 (Grade ${grade})** (${payload.passedChecks}/${payload.totalChecks} passed)`,
+        `- **Timestamp**: ${payload.timestamp}`,
+        "",
+        "| Status | Check ID | CWE | Name | Detail |",
+        "| :--- | :--- | :--- | :--- | :--- |"
+      ];
+      for (const r of results) {
+        md.push(`| ${r.passed ? "PASS" : "FAIL"} | \`${r.id}\` | ${r.cwe} | ${r.name} | ${r.detail} |`);
+      }
+      rendered = md.join("\n");
     } else {
-      const lines = [`local-ai-ingestion-bench v${TOOL_VERSION} — Reference Pipeline Self-Test`, ""];
+      const lines = [
+        `local-ai-ingestion-bench v${TOOL_VERSION} — Reference Pipeline Self-Test`,
+        `Score: ${score}/100 (Grade ${grade})`,
+        ""
+      ];
       for (const r of results) {
         lines.push(`[${r.passed ? "PASS" : "FAIL"}] ${r.id} (${r.cwe}) - ${r.name}`);
         lines.push(`       ${r.detail}`);
@@ -133,7 +160,9 @@ async function main(): Promise<void> {
   }
   if (args.includes("--self-test")) {
     const fmtIdx = args.indexOf("--format");
-    const format = fmtIdx >= 0 && args[fmtIdx + 1] === "json" ? "json" : "console";
+    const fmtVal = fmtIdx >= 0 ? args[fmtIdx + 1] : "console";
+    const format: "console" | "json" | "markdown" =
+      fmtVal === "json" ? "json" : fmtVal === "markdown" ? "markdown" : "console";
     const outIdx = args.indexOf("--output");
     const outputPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
     await runSelfTest(format, outputPath);

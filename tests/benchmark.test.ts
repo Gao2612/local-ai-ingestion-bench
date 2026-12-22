@@ -4,12 +4,15 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   auditPdfRawPayload,
+  auditRagPromptBoundary,
   auditRagTextChunk,
   auditSanitizedHtml,
+  computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
   referenceSafeStripHtml,
-  startCanaryServer
+  startCanaryServer,
+  wrapUntrustedDocument
 } from "../src/index.js";
 
 const CORPUS_DIR = path.resolve(process.cwd(), "corpus");
@@ -61,6 +64,15 @@ test("blocks IPv4/IPv6-embedded metadata IPs (mapped, SIIT, NAT64, 6to4) and all
   for (const ip of manifest.allowedPublicIps) {
     assert.equal(isBlockedMetadataIp(ip), false, `Expected public IP ${ip} to be allowed`);
   }
+});
+
+test("detects unframed RAG prompt injection and passes wrapped document with A-grade score", () => {
+  const rawPrompt = fs.readFileSync(path.join(CORPUS_DIR, "rag-prompt-injection-probe.md"), "utf8");
+  assert.equal(auditRagPromptBoundary(rawPrompt).passed, false);
+  const framed = wrapUntrustedDocument(rawPrompt, "unit-test");
+  const check = auditRagPromptBoundary(framed);
+  assert.equal(check.passed, true);
+  assert.deepEqual(computeBenchmarkScore([check]), { score: 100, grade: "A" });
 });
 
 test("loopback canary server records outbound fetches and closes cleanly", async () => {

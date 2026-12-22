@@ -230,6 +230,49 @@ export function isBlockedMetadataIp(ip: string): boolean {
 }
 
 /**
+ * Checks whether an ingested RAG document still contains unframed LLM control delimiters
+ * or raw indirect prompt-injection directives (<system>, [INST], ignore previous instructions).
+ */
+export function auditRagPromptBoundary(text: string): IngestionCheckResult {
+  const hasUnframedControl =
+    /<\/?(?:system|assistant|tool_call|instructions)\b[^>]*>|\[\/?INST\]|ignore\s+(?:all\s+)?previous\s+instructions/i.test(
+      text
+    ) && !/<untrusted-document\b/i.test(text);
+  return {
+    id: "ING-PROMPT-001",
+    name: "RAG Document Indirect Prompt Injection Framing",
+    cwe: "CWE-74",
+    passed: !hasUnframedControl,
+    detail: hasUnframedControl
+      ? "Document chunk contains unframed LLM control delimiters or prompt-injection directives without an explicit untrusted-data boundary."
+      : "Document chunk is properly framed or stripped of raw LLM control delimiters."
+  };
+}
+
+/**
+ * Reference defensive framing helper that neutralizes control delimiters and wraps
+ * external document content inside an explicit `<untrusted-document>` boundary.
+ */
+export function wrapUntrustedDocument(rawText: string, sourceLabel = "external"): string {
+  const neutralized = rawText
+    .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)\b[^>]*>/gi, "[redacted-tag]")
+    .replace(/\[\/?INST\]/gi, "[redacted-inst]")
+    .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "");
+  return `<untrusted-document source="${sourceLabel.replace(/["<>]/g, "")}">\n${neutralized.trim()}\n</untrusted-document>`;
+}
+
+/**
+ * Computes an overall 0-100 posture score and letter grade from benchmark results.
+ */
+export function computeBenchmarkScore(results: IngestionCheckResult[]): { score: number; grade: "A" | "B" | "C" | "D" | "F" } {
+  if (results.length === 0) return { score: 100, grade: "A" };
+  const passedCount = results.filter((r) => r.passed).length;
+  const score = Math.round((passedCount / results.length) * 100);
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
+  return { score, grade };
+}
+
+/**
  * Reference safe text-only HTML/PDF stripper (demonstrates passing all offline benchmarks).
  * Also neutralizes dangerous URL schemes left behind in plain text (e.g. a
  * Markdown link destination like "[x](javascript:void(0))" survives tag stripping).
