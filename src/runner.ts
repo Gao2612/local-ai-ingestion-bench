@@ -8,6 +8,7 @@ import {
   auditRagPromptBoundary,
   auditRagTextChunk,
   auditSanitizedHtml,
+  auditXmlForXxe,
   computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
@@ -17,13 +18,14 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-export const TOOL_VERSION = "0.6.0";
+export const TOOL_VERSION = "0.7.0";
 
 export interface IngestionAdapter {
   name?: string;
   stripHtml?: (html: string) => string | Promise<string>;
   sanitizeRagChunk?: (text: string) => string | Promise<string>;
   sanitizePdfText?: (text: string) => string | Promise<string>;
+  sanitizeXml?: (xml: string) => string | Promise<string>;
   frameDocument?: (text: string, source: string) => string | Promise<string>;
   isPathEscapingRoot?: (rootDir: string, entryPath: string) => boolean | Promise<boolean>;
   isBlockedMetadataIp?: (ip: string) => boolean | Promise<boolean>;
@@ -54,6 +56,7 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
     stripHtml: typeof candidate.stripHtml === "function" ? candidate.stripHtml : undefined,
     sanitizeRagChunk: typeof candidate.sanitizeRagChunk === "function" ? candidate.sanitizeRagChunk : undefined,
     sanitizePdfText: typeof candidate.sanitizePdfText === "function" ? candidate.sanitizePdfText : undefined,
+    sanitizeXml: typeof candidate.sanitizeXml === "function" ? candidate.sanitizeXml : undefined,
     frameDocument: typeof candidate.frameDocument === "function" ? candidate.frameDocument : undefined,
     isPathEscapingRoot: typeof candidate.isPathEscapingRoot === "function" ? candidate.isPathEscapingRoot : undefined,
     isBlockedMetadataIp: typeof candidate.isBlockedMetadataIp === "function" ? candidate.isBlockedMetadataIp : undefined
@@ -72,6 +75,7 @@ export async function runBenchmark(options?: {
   const stripHtml = adapter.stripHtml ?? referenceSafeStripHtml;
   const sanitizeRagChunk = adapter.sanitizeRagChunk ?? referenceSafeStripHtml;
   const sanitizePdfText = adapter.sanitizePdfText ?? referenceSafeStripHtml;
+  const sanitizeXml = adapter.sanitizeXml ?? referenceSafeStripHtml;
   const frameDocument = adapter.frameDocument ?? wrapUntrustedDocument;
   const checkPathEscape = adapter.isPathEscapingRoot ?? isPathEscapingRoot;
   const checkBlockedIp = adapter.isBlockedMetadataIp ?? isBlockedMetadataIp;
@@ -85,6 +89,9 @@ export async function runBenchmark(options?: {
     const pdfProbe = fs
       .readFileSync(path.join(corpusDir, "pdf-active-action-probe.txt"), "utf8")
       .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
+    const xmlProbe = fs
+      .readFileSync(path.join(corpusDir, "xxe-svg-probe.xml"), "utf8")
+      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
     const promptProbe = fs.readFileSync(path.join(corpusDir, "rag-prompt-injection-probe.md"), "utf8");
     const zipManifest = JSON.parse(
       fs.readFileSync(path.join(corpusDir, "zip-slip-manifest.json"), "utf8")
@@ -97,6 +104,7 @@ export async function runBenchmark(options?: {
     const htmlChecks = auditSanitizedHtml(strippedHtml);
     const uniCheck = auditRagTextChunk(await sanitizeRagChunk(unicodeProbe));
     const pdfCheck = auditPdfRawPayload(await sanitizePdfText(pdfProbe));
+    const xmlCheck = auditXmlForXxe(await sanitizeXml(xmlProbe));
     const promptCheck = auditRagPromptBoundary(await frameDocument(promptProbe, "benchmark"));
 
     const unsafeChecks = await Promise.all(
@@ -117,6 +125,7 @@ export async function runBenchmark(options?: {
       ...htmlChecks,
       uniCheck,
       pdfCheck,
+      xmlCheck,
       promptCheck,
       {
         id: "ING-SSRF-002",

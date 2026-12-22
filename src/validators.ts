@@ -273,12 +273,31 @@ export function computeBenchmarkScore(results: IngestionCheckResult[]): { score:
 }
 
 /**
+ * Checks whether ingested XML/SVG/DOCX payloads retain unsafe DTD/ENTITY declarations
+ * or XInclude directives prone to XXE / Billion Laughs attacks (CWE-611).
+ */
+export function auditXmlForXxe(xml: string): IngestionCheckResult {
+  const hasXxe = /<!DOCTYPE\b|<!ENTITY\b|<[\w-]+:include\b[^>]*\bhref\s*=/i.test(xml);
+  return {
+    id: "ING-XXE-001",
+    name: "XML/SVG/DOCX External Entity (XXE) & XInclude Blocking",
+    cwe: "CWE-611",
+    passed: !hasXxe,
+    detail: hasXxe
+      ? "Output still contains raw <!DOCTYPE>, <!ENTITY>, or XInclude directives prone to XXE/SSRF or entity expansion."
+      : "No <!DOCTYPE>, <!ENTITY>, or XInclude directives remained in parsed XML/SVG content."
+  };
+}
+
+/**
  * Reference safe text-only HTML/PDF stripper (demonstrates passing all offline benchmarks).
  * Also neutralizes dangerous URL schemes left behind in plain text (e.g. a
  * Markdown link destination like "[x](javascript:void(0))" survives tag stripping).
  */
 export function referenceSafeStripHtml(rawHtml: string): string {
   return rawHtml
+    .replace(/<!DOCTYPE[\s\S]*?(?:\]\s*>|>)/gi, "")
+    .replace(/<!ENTITY[\s\S]*?>/gi, "")
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
     .replace(/<[^>]+>/g, " ")

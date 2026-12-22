@@ -192,11 +192,11 @@ test("runBenchmark passes reference pipeline and formats valid SARIF 2.1.0", asy
   assert.equal(payload.passed, true);
   assert.equal(payload.score, 100);
   assert.equal(payload.grade, "A");
-  assert.equal(payload.totalChecks, 8);
+  assert.equal(payload.totalChecks, 9);
 
   const sarif = JSON.parse(formatSarif(payload));
   assert.equal(sarif.version, "2.1.0");
-  assert.equal(sarif.runs[0].tool.driver.rules.length, 8);
+  assert.equal(sarif.runs[0].tool.driver.rules.length, 9);
   assert.equal(sarif.runs[0].results.length, 0);
 });
 
@@ -303,4 +303,12 @@ test("binary corpus generators produce valid PKZIP Zip-Slip archive and PDF 1.4 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+import { auditXmlForXxe } from "../src/index.js";
+
+test("detects XML/SVG XXE and XInclude directives (ING-XXE-001) and passes stripped content", () => {
+  const rawXml = fs.readFileSync(path.join(CORPUS_DIR, "xxe-svg-probe.xml"), "utf8");
+  assert.equal(auditXmlForXxe(rawXml).passed, false);
+  assert.equal(auditXmlForXxe(referenceSafeStripHtml(rawXml)).passed, true);
 });
