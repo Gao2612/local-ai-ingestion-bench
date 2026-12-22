@@ -1,3 +1,4 @@
+import net from "node:net";
 import path from "node:path";
 
 export interface IngestionCheckResult {
@@ -169,6 +170,63 @@ export function auditPdfRawPayload(text: string): IngestionCheckResult {
       ? "Output still contains raw PDF active action tokens (/JavaScript, /JS, /OpenAction, /Launch, or /AA)."
       : "No raw PDF active action directives remained in extracted content."
   };
+}
+
+const METADATA_IPV4 = new Set(["100.100.100.200", "192.0.0.192"]);
+
+function parseIpv6Groups(ip: string): number[] | null {
+  let addr = ip.replace(/%.*$/, "");
+  const lastColon = addr.lastIndexOf(":");
+  const tail = addr.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const parts = tail.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return null;
+    addr = `${addr.slice(0, lastColon + 1)}${((parts[0] << 8) | parts[1]).toString(16)}:${((parts[2] << 8) | parts[3]).toString(16)}`;
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").map((g) => parseInt(g, 16)) : [];
+  const right = halves[1] ? halves[1].split(":").map((g) => parseInt(g, 16)) : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+  const groups = halves.length === 2 ? [...left, ...Array<number>(missing).fill(0), ...right] : left;
+  return groups.length === 8 ? groups : null;
+}
+
+/**
+ * Checks whether an IP literal targets link-local or cloud metadata endpoints,
+ * including IPv4-mapped (::ffff:0:0/96), SIIT IPv4-translated (::ffff:0:0:0/96),
+ * NAT64 (64:ff9b::/96), and 6to4 (2002::/16) IPv6 embeddings (CWE-918).
+ */
+export function isBlockedMetadataIp(ip: string): boolean {
+  const kind = net.isIP(ip);
+  if (kind === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return (a === 169 && b === 254) || METADATA_IPV4.has(ip);
+  }
+  if (kind !== 6) return false;
+  const g = parseIpv6Groups(ip);
+  if (!g) return false;
+  const decodePair = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return isBlockedMetadataIp(decodePair(g[6], g[7]));
+  }
+  // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return isBlockedMetadataIp(decodePair(g[6], g[7]));
+  }
+  // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix)
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isBlockedMetadataIp(decodePair(g[6], g[7]));
+  }
+  // 2002::/16 (RFC 3056 6to4)
+  if (g[0] === 0x2002) {
+    return isBlockedMetadataIp(decodePair(g[1], g[2]));
+  }
+  // fe80::/10 (IPv6 link-local) & fd00:ec2::254 (AWS IPv6 IMDS)
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  return g[0] === 0xfd00 && g[1] === 0xec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x254;
 }
 
 /**

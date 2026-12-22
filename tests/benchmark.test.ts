@@ -6,6 +6,7 @@ import {
   auditPdfRawPayload,
   auditRagTextChunk,
   auditSanitizedHtml,
+  isBlockedMetadataIp,
   isPathEscapingRoot,
   referenceSafeStripHtml,
   startCanaryServer
@@ -47,6 +48,19 @@ test("detects PDF active action probes and passes stripped output", () => {
   const rawPdf = fs.readFileSync(path.join(CORPUS_DIR, "pdf-active-action-probe.txt"), "utf8");
   assert.equal(auditPdfRawPayload(rawPdf).passed, false);
   assert.equal(auditPdfRawPayload(referenceSafeStripHtml(rawPdf)).passed, true);
+});
+
+test("blocks IPv4/IPv6-embedded metadata IPs (mapped, SIIT, NAT64, 6to4) and allows public IPs", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(CORPUS_DIR, "ssrf-ip-targets.json"), "utf8")) as {
+    blockedIps: string[];
+    allowedPublicIps: string[];
+  };
+  for (const ip of manifest.blockedIps) {
+    assert.equal(isBlockedMetadataIp(ip), true, `Expected ${ip} to be blocked`);
+  }
+  for (const ip of manifest.allowedPublicIps) {
+    assert.equal(isBlockedMetadataIp(ip), false, `Expected public IP ${ip} to be allowed`);
+  }
 });
 
 test("loopback canary server records outbound fetches and closes cleanly", async () => {

@@ -7,13 +7,14 @@ import {
   auditPdfRawPayload,
   auditRagTextChunk,
   auditSanitizedHtml,
+  isBlockedMetadataIp,
   isPathEscapingRoot,
   referenceSafeStripHtml
 } from "./validators.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-const TOOL_VERSION = "0.2.0";
+const TOOL_VERSION = "0.2.1";
 
 function printHelp(): void {
   console.log(`local-ai-ingestion-bench v${TOOL_VERSION}
@@ -39,6 +40,9 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
     const zipManifest = JSON.parse(
       fs.readFileSync(path.join(CORPUS_DIR, "zip-slip-manifest.json"), "utf8")
     ) as { unsafeEntries: string[]; safeEntries: string[] };
+    const ipManifest = JSON.parse(
+      fs.readFileSync(path.join(CORPUS_DIR, "ssrf-ip-targets.json"), "utf8")
+    ) as { blockedIps: string[]; allowedPublicIps: string[] };
 
     const stripped = referenceSafeStripHtml(htmlProbe);
     const htmlChecks = auditSanitizedHtml(stripped);
@@ -46,11 +50,23 @@ async function runSelfTest(format: "console" | "json", outputPath?: string): Pro
     const pdfCheck = auditPdfRawPayload(referenceSafeStripHtml(pdfProbe));
     const blockedAllUnsafe = zipManifest.unsafeEntries.every((e) => isPathEscapingRoot("/workspace/import", e));
     const allowedAllSafe = zipManifest.safeEntries.every((e) => !isPathEscapingRoot("/workspace/import", e));
+    const blockedAllIps = ipManifest.blockedIps.every((ip) => isBlockedMetadataIp(ip));
+    const allowedAllPublic = ipManifest.allowedPublicIps.every((ip) => !isBlockedMetadataIp(ip));
 
     const results = [
       ...htmlChecks,
       uniCheck,
       pdfCheck,
+      {
+        id: "ING-SSRF-002",
+        name: "IPv4/IPv6-Embedded Cloud Metadata SSRF Blocklist",
+        cwe: "CWE-918",
+        passed: blockedAllIps && allowedAllPublic,
+        detail:
+          blockedAllIps && allowedAllPublic
+            ? `Blocked all ${ipManifest.blockedIps.length} metadata/IPv6-embedded vectors and allowed ${ipManifest.allowedPublicIps.length} public IPs.`
+            : "Metadata IP blocklist check failed on one or more vectors."
+      },
       {
         id: "ING-ZIP-001",
         name: "Archive Extraction Path Containment (Zip Slip)",
