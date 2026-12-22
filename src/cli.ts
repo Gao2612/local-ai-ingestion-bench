@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { emitBinaryCorpus } from "./binaryCorpus.js";
 import { startCanaryServer } from "./canaryServer.js";
 import { BenchmarkPayload, TOOL_VERSION, formatSarif, loadAdapter, runBenchmark } from "./runner.js";
 import { createSubprocessAdapter } from "./subprocessAdapter.js";
@@ -15,6 +16,7 @@ Usage:
   local-ai-ingestion-bench --self-test [--format console|json|markdown|sarif] [--output <file>]
   local-ai-ingestion-bench --adapter <module.mjs> [--format console|json|markdown|sarif] [--output <file>]
   local-ai-ingestion-bench --adapter-cmd "<cli-command>" [--format console|json|markdown|sarif] [--output <file>]
+  local-ai-ingestion-bench --emit-corpus <dir> [--canary-url <http://127.0.0.1:8787>]
   local-ai-ingestion-bench --canary        Start loopback-only canary server and print probe URLs
   local-ai-ingestion-bench --help          Show this help
 `);
@@ -64,6 +66,20 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.includes("-h") || args.includes("--help") || args.length === 0) {
     printHelp();
+    return;
+  }
+
+  const emitIdx = args.indexOf("--emit-corpus");
+  if (emitIdx >= 0) {
+    const outDir = args[emitIdx + 1];
+    if (!outDir) {
+      console.error("Missing output directory after --emit-corpus");
+      process.exit(2);
+    }
+    const urlIdx = args.indexOf("--canary-url");
+    const canaryUrl = urlIdx >= 0 && args[urlIdx + 1] ? args[urlIdx + 1] : "http://127.0.0.1:8787";
+    const summary = emitBinaryCorpus(outDir, canaryUrl);
+    console.log(`Emitted ${summary.files.length} benign corpus probe(s) (including binary .zip & .pdf) to ${summary.outputDir}`);
     return;
   }
 

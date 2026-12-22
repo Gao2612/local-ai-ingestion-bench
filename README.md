@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite (`v0.5.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 8 ingestion security vectors:
+A **defensive, loopback-only canary benchmark suite (`v0.6.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 8 ingestion security vectors:
 
 - **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
 - **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`), SIIT, NAT64, and 6to4 IPv6 bypasses.
@@ -12,6 +12,7 @@ A **defensive, loopback-only canary benchmark suite (`v0.5.0`)** for testing loc
 - **RAG Indirect Prompt Injection Framing (`ING-PROMPT-001`, `CWE-74`)**: Verifies untrusted document chunks are framed inside explicit data boundaries rather than leaking raw `<system>` / `[INST]` control tokens.
 - **Archive Extraction Zip Slip (`ING-ZIP-001`, `CWE-22`)**: Enforces POSIX and Windows traversal containment (`..`, drive-relative `C:foo`, UNC/backslash paths).
 - **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound HTTP requests hit the local `127.0.0.1` canary during ingestion.
+- **Real Binary `.zip` & `.pdf` Probe Generator (`--emit-corpus <dir>`)**: Zero-dependency PKZIP (benign `../canary-zipslip.txt` traversal entry) and minimal `%PDF-1.4` (`/OpenAction` + `/JavaScript`) binary generator for black-box archive and PDF parser testing.
 - **Pluggable External Parser Adapters (`--adapter <module.mjs>` & Cross-Language `--adapter-cmd "<cli>"`) & SARIF 2.1.0 (`--format sarif`)**: Benchmark your own Node/TS, Python, Go, or Rust RAG/HTML/PDF parser in CI and upload results directly to GitHub Code Scanning.
 
 All probes are strictly **benign and loopback-only (`127.0.0.1`)** with zero runtime external dependencies.
@@ -55,7 +56,7 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.5.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.6.0
   with:
     adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
     format: "sarif"
@@ -84,6 +85,9 @@ node dist/cli.js --self-test
 # Benchmark an external parser adapter and export JSON/Markdown/SARIF
 node dist/cli.js --adapter ./my-adapter.mjs --format markdown --output report.md
 node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
+
+# Emit real binary .zip (Zip Slip) & .pdf (Active Action) + full corpus probes for black-box testing
+node dist/cli.js --emit-corpus ./corpus-out --canary-url http://127.0.0.1:8787
 
 # Start standalone loopback canary server
 node dist/cli.js --canary

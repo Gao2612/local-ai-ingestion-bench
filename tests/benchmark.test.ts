@@ -276,3 +276,31 @@ process.stdin.on("end", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+import { buildBenignActiveActionPdf, buildBenignZipSlipArchive, emitBinaryCorpus } from "../src/index.js";
+
+test("binary corpus generators produce valid PKZIP Zip-Slip archive and PDF 1.4 active-action probe", () => {
+  const zip = buildBenignZipSlipArchive();
+  assert.equal(zip.readUInt32LE(0), 0x04034b50); // PK\x03\x04
+  assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50); // EOCD PK\x05\x06
+  assert.ok(zip.includes(Buffer.from("notes/readme.txt", "utf8")));
+  assert.ok(zip.includes(Buffer.from("../canary-zipslip.txt", "utf8")));
+
+  const pdf = buildBenignActiveActionPdf("http://127.0.0.1:9999");
+  const pdfText = pdf.toString("utf8");
+  assert.ok(pdfText.startsWith("%PDF-1.4\n"));
+  assert.ok(pdfText.trimEnd().endsWith("%%EOF"));
+  assert.equal(auditPdfRawPayload(pdfText).passed, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-emit-"));
+  try {
+    const summary = emitBinaryCorpus(tmpDir, "http://127.0.0.1:9999", CORPUS_DIR);
+    assert.ok(summary.files.includes("benign-zip-slip.zip"));
+    assert.ok(summary.files.includes("benign-active-action.pdf"));
+    assert.ok(summary.files.includes("manifest.json"));
+    assert.ok(fs.existsSync(path.join(tmpDir, "benign-zip-slip.zip")));
+    assert.ok(fs.existsSync(path.join(tmpDir, "benign-active-action.pdf")));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
