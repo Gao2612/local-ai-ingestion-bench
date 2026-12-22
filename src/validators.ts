@@ -41,10 +41,20 @@ export function isPathEscapingRoot(rootDir: string, entryPath: string): boolean 
  * tab/newline characters inside URL schemes ("java\tscript:"), so those are
  * removed as well.
  */
+function decodeCodePoint(value: number): string {
+  // Hostile input must not crash the auditor: out-of-range references such as
+  // "&#99999999;" (or digit strings long enough to overflow to Infinity)
+  // make String.fromCodePoint throw RangeError. Browsers substitute U+FFFD
+  // for invalid references, so mirror that.
+  return Number.isFinite(value) && value >= 0 && value <= 0x10ffff
+    ? String.fromCodePoint(value)
+    : "�";
+}
+
 function normalizeForAudit(html: string): string {
   const decoded = html
-    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);?/g, (_, dec: string) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex: string) => decodeCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);?/g, (_, dec: string) => decodeCodePoint(parseInt(dec, 10)))
     .replace(/&colon;/gi, ":")
     .replace(/&tab;/gi, "\t")
     .replace(/&newline;/gi, "\n");

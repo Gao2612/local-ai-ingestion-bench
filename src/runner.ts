@@ -18,7 +18,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-export const TOOL_VERSION = "0.7.0";
+export const TOOL_VERSION = "0.7.1";
 
 export interface IngestionAdapter {
   name?: string;

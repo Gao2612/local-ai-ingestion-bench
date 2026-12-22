@@ -312,3 +312,15 @@ test("detects XML/SVG XXE and XInclude directives (ING-XXE-001) and passes strip
   assert.equal(auditXmlForXxe(rawXml).passed, false);
   assert.equal(auditXmlForXxe(referenceSafeStripHtml(rawXml)).passed, true);
 });
+
+test("audit survives out-of-range numeric character references instead of throwing", () => {
+  // "&#99999999;" exceeds U+10FFFF and a several-hundred-digit reference
+  // overflows parseInt to Infinity; both used to crash normalizeForAudit
+  // with RangeError, letting hostile input DoS the auditor itself.
+  const hostile = `<p>&#99999999; &#x110000; &#${"9".repeat(400)};</p>`;
+  const checks = auditSanitizedHtml(hostile);
+  assert.ok(checks.every((c) => c.passed));
+  // Valid entity decoding still works after the guard.
+  const smuggled = auditSanitizedHtml('<a href="&#106;avascript:void(0)">x</a>');
+  assert.equal(smuggled[0].passed, false);
+});
