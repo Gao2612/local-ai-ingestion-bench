@@ -20,3 +20,11 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run bench:demo
+      - name: Smoke test SARIF 2.1.0 & binary corpus emission
+        run: |
+          node dist/cli.js --self-test --format sarif --output /tmp/bench.sarif
+          node dist/cli.js --emit-corpus /tmp/corpus-out --canary-url http://127.0.0.1:8787
+          test -f /tmp/bench.sarif
+          test -f /tmp/corpus-out/benign-zip-slip.zip
+          test -f /tmp/corpus-out/benign-active-action.pdf
+          test -f /tmp/corpus-out/benign-rag-probe.docx

@@ -324,3 +324,26 @@ test("audit survives out-of-range numeric character references instead of throwi
   const smuggled = auditSanitizedHtml('<a href="&#106;avascript:void(0)">x</a>');
   assert.equal(smuggled[0].passed, false);
 });
+
+import { buildBenignDocxProbe } from "../src/index.js";
+
+test("buildBenignDocxProbe generates a valid OOXML .docx archive containing XXE, Unicode, and prompt probes", () => {
+  const docx = buildBenignDocxProbe("http://127.0.0.1:9999");
+  assert.equal(docx.readUInt32LE(0), 0x04034b50); // PK\x03\x04
+  assert.equal(docx.readUInt32LE(docx.length - 22), 0x06054b50); // EOCD PK\x05\x06
+  assert.ok(docx.includes(Buffer.from("[Content_Types].xml", "utf8")));
+  assert.ok(docx.includes(Buffer.from("word/document.xml", "utf8")));
+  const text = docx.toString("utf8");
+  assert.equal(auditXmlForXxe(text).passed, false);
+  assert.equal(auditRagTextChunk(text).passed, false);
+  assert.equal(auditRagPromptBoundary(text).passed, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-docx-"));
+  try {
+    const summary = emitBinaryCorpus(tmpDir, "http://127.0.0.1:9999", CORPUS_DIR);
+    assert.ok(summary.files.includes("benign-rag-probe.docx"));
+    assert.ok(fs.existsSync(path.join(tmpDir, "benign-rag-probe.docx")));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
