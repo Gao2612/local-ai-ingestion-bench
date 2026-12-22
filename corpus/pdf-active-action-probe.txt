@@ -1,0 +1,6 @@
+%PDF-1.7
+% Benign structural probe (non-executable) for verifying PDF ingestion sanitizers strip active actions.
+1 0 obj << /Type /Catalog /OpenAction 2 0 R >> endobj
+2 0 obj << /Type /Action /S /JavaScript /JS (void(0)) >> endobj
+3 0 obj << /Type /Action /S /URI /URI ({{CANARY_BASE}}/canary/pdf-uri) >> endobj
+%%EOF

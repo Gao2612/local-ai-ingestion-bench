@@ -7,7 +7,9 @@ A **defensive, loopback-only canary benchmark suite** for testing local AI docum
 - **Offline-to-Online SSRF (`CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
 - **Active HTML/SVG Rendering XSS (`CWE-79`)**: Verifies stripping of `<script>`, `<iframe>`, `<foreignObject>`, inline event handlers, and `javascript:` links.
 - **Invisible Unicode / Bidi Smuggling (`CWE-116`)**: Verifies whether RAG text chunkers strip zero-width and bidirectional Trojan Source control characters.
+- **PDF Active Action Stripping (`CWE-94`)**: Verifies extraction pipelines strip `/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, and `/AA` directives.
 - **Archive Extraction Zip Slip (`CWE-22`)**: Provides POSIX and Windows traversal manifests to verify root-directory containment.
+- **CI-Ready JSON Output & GitHub Action (`action.yml`)**: Supports `--format json --output bench.json` and 5-line GitHub Actions integration (`uses: Gao2612/local-ai-ingestion-bench@v0.2.0`).
 
 All probes are strictly **benign and loopback-only (`127.0.0.1`)** with zero runtime external dependencies.
 

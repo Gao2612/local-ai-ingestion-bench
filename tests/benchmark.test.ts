@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  auditPdfRawPayload,
   auditRagTextChunk,
   auditSanitizedHtml,
   isPathEscapingRoot,
@@ -40,6 +41,12 @@ test("enforces Zip Slip path containment across POSIX and Windows cases", () => 
   for (const entry of manifest.safeEntries) {
     assert.equal(isPathEscapingRoot("/workspace/import", entry), false, `Expected safe path for ${entry}`);
   }
+});
+
+test("detects PDF active action probes and passes stripped output", () => {
+  const rawPdf = fs.readFileSync(path.join(CORPUS_DIR, "pdf-active-action-probe.txt"), "utf8");
+  assert.equal(auditPdfRawPayload(rawPdf).passed, false);
+  assert.equal(auditPdfRawPayload(referenceSafeStripHtml(rawPdf)).passed, true);
 });
 
 test("loopback canary server records outbound fetches and closes cleanly", async () => {

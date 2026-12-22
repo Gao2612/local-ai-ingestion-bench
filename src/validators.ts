@@ -155,7 +155,24 @@ export function auditRagTextChunk(text: string): IngestionCheckResult {
 }
 
 /**
- * Reference safe text-only HTML stripper (demonstrates passing all offline benchmarks).
+ * Checks whether extracted PDF text/metadata still contains raw active PDF action directives
+ * (/JavaScript, /JS, /OpenAction, /Launch, /AA) that should be stripped before rendering or indexing.
+ */
+export function auditPdfRawPayload(text: string): IngestionCheckResult {
+  const hasActivePdfObj = /\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/i.test(text);
+  return {
+    id: "ING-PDF-001",
+    name: "PDF Active Action & Embedded Script Stripping",
+    cwe: "CWE-94",
+    passed: !hasActivePdfObj,
+    detail: hasActivePdfObj
+      ? "Output still contains raw PDF active action tokens (/JavaScript, /JS, /OpenAction, /Launch, or /AA)."
+      : "No raw PDF active action directives remained in extracted content."
+  };
+}
+
+/**
+ * Reference safe text-only HTML/PDF stripper (demonstrates passing all offline benchmarks).
  * Also neutralizes dangerous URL schemes left behind in plain text (e.g. a
  * Markdown link destination like "[x](javascript:void(0))" survives tag stripping).
  */
@@ -166,6 +183,7 @@ export function referenceSafeStripHtml(rawHtml: string): string {
     .replace(/<[^>]+>/g, " ")
     .replace(/\b(?:javascript|vbscript)\s*:/gi, "blocked:")
     .replace(/\bdata\s*:\s*text\/html/gi, "blocked:")
+    .replace(/\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/gi, "")
     .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "")
     .replace(/\s+/g, " ")
     .trim();

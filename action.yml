@@ -1,0 +1,41 @@
+name: "local-ai-ingestion-bench"
+description: "Run defensive loopback-only canary benchmarks for local AI document and RAG ingestion pipelines."
+author: "Gao2612"
+
+branding:
+  icon: "check-circle"
+  color: "green"
+
+inputs:
+  format:
+    description: "Output format: console or json"
+    required: false
+    default: "console"
+  output:
+    description: "Optional file path to write benchmark results"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Build benchmark suite
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --silent
+        npm run build
+
+    - name: Run self-test benchmark
+      shell: bash
+      run: |
+        OUT_ARG=""
+        if [ -n "${{ inputs.output }}" ]; then
+          OUT_ARG="--output ${{ inputs.output }}"
+        fi
+        node "${{ github.action_path }}/dist/cli.js" --self-test --format "${{ inputs.format }}" $OUT_ARG
