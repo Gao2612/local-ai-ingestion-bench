@@ -16,7 +16,11 @@ inputs:
     required: false
     default: ""
   adapter:
-    description: "Optional path to an external parser adapter (.mjs) to benchmark"
+    description: "Optional path to an external ESM parser adapter (.mjs) to benchmark"
+    required: false
+    default: ""
+  adapter-cmd:
+    description: "Optional cross-language CLI command (Python/Go/Rust) implementing JSON stdin/stdout adapter hooks"
     required: false
     default: ""
 
@@ -41,6 +45,8 @@ runs:
         ARGS="--self-test"
         if [ -n "${{ inputs.adapter }}" ]; then
           ARGS="--adapter ${{ inputs.adapter }}"
+        elif [ -n "${{ inputs.adapter-cmd }}" ]; then
+          ARGS="--adapter-cmd \"${{ inputs.adapter-cmd }}\""
         fi
         OUT_ARG=""
         if [ -n "${{ inputs.output }}" ]; then

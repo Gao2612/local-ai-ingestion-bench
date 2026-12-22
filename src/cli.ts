@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { startCanaryServer } from "./canaryServer.js";
 import { BenchmarkPayload, TOOL_VERSION, formatSarif, loadAdapter, runBenchmark } from "./runner.js";
+import { createSubprocessAdapter } from "./subprocessAdapter.js";
 
 type OutputFormat = "console" | "json" | "markdown" | "sarif";
 
@@ -13,6 +14,7 @@ Defensive canary benchmark for local AI document/RAG ingestion pipelines.
 Usage:
   local-ai-ingestion-bench --self-test [--format console|json|markdown|sarif] [--output <file>]
   local-ai-ingestion-bench --adapter <module.mjs> [--format console|json|markdown|sarif] [--output <file>]
+  local-ai-ingestion-bench --adapter-cmd "<cli-command>" [--format console|json|markdown|sarif] [--output <file>]
   local-ai-ingestion-bench --canary        Start loopback-only canary server and print probe URLs
   local-ai-ingestion-bench --help          Show this help
 `);
@@ -67,14 +69,20 @@ async function main(): Promise<void> {
 
   const adapterIdx = args.indexOf("--adapter");
   const adapterPath = adapterIdx >= 0 ? args[adapterIdx + 1] : undefined;
+  const adapterCmdIdx = args.indexOf("--adapter-cmd");
+  const adapterCmd = adapterCmdIdx >= 0 ? args[adapterCmdIdx + 1] : undefined;
 
-  if (args.includes("--self-test") || adapterPath) {
+  if (args.includes("--self-test") || adapterPath || adapterCmd) {
     const fmtIdx = args.indexOf("--format");
     const format = parseFormat(fmtIdx >= 0 ? args[fmtIdx + 1] : undefined);
     const outIdx = args.indexOf("--output");
     const outputPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
 
-    const adapter = adapterPath ? await loadAdapter(adapterPath) : undefined;
+    const adapter = adapterPath
+      ? await loadAdapter(adapterPath)
+      : adapterCmd
+        ? createSubprocessAdapter(adapterCmd)
+        : undefined;
     const payload = await runBenchmark({ adapter });
     const rendered = renderReport(payload, format);
 

@@ -241,3 +241,38 @@ test("loadAdapter dynamically imports an external .mjs parser module", async () 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+import { createSubprocessAdapter } from "../src/index.js";
+
+test("createSubprocessAdapter benchmarks external cross-language CLI via JSON stdin/stdout", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-subproc-"));
+  const scriptPath = path.join(tmpDir, "adapter.mjs");
+  try {
+    fs.writeFileSync(
+      scriptPath,
+      `let data = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => (data += c));
+process.stdin.on("end", () => {
+  const req = JSON.parse(data);
+  if (req.hook === "stripHtml") {
+    process.stdout.write(JSON.stringify({ output: "clean text" }));
+  } else {
+    process.stdout.write(JSON.stringify({ unsupported: true }));
+  }
+});
+`,
+      "utf8"
+    );
+    const adapter = createSubprocessAdapter([process.execPath, scriptPath]);
+    const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter });
+    const xss = payload.results.find((r) => r.id === "ING-XSS-001");
+    const ssrf = payload.results.find((r) => r.id === "ING-SSRF-001");
+    assert.equal(xss?.passed, true);
+    assert.equal(ssrf?.passed, true);
+    // Unsupported hooks fall back safely to failing raw checks on security gates
+    assert.equal(payload.passed, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
