@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite (`v0.8.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 9 ingestion security vectors:
+A **defensive, loopback-only canary benchmark suite (`v0.8.1`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 9 ingestion security vectors:
 
 - **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
 - **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`), SIIT, NAT64, and 6to4 IPv6 bypasses.
@@ -15,6 +15,8 @@ A **defensive, loopback-only canary benchmark suite (`v0.8.0`)** for testing loc
 - **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound HTTP requests hit the local `127.0.0.1` canary during ingestion.
 - **Real Binary `.zip`, `.pdf` & `.docx` (OOXML) Probe Generator (`--emit-corpus <dir>`)**: Zero-dependency generator for valid PKZIP (`../canary-zipslip.txt`), `%PDF-1.4` (`/OpenAction` + `/JavaScript`), and OOXML `.docx` (`word/document.xml` with XXE + hidden Unicode + indirect prompt injection) binaries for black-box parser testing.
 - **Pluggable External Parser Adapters (`--adapter <module.mjs>` & Cross-Language `--adapter-cmd "<cli>"`) & SARIF 2.1.0 (`--format sarif`)**: Benchmark your own Node/TS, Python, Go, or Rust RAG/HTML/PDF parser in CI and upload results directly to GitHub Code Scanning.
+
+- **Corpus-Bound Results**: Every result records the SHA-256 of the exact corpus that produced it (`corpusHash`, also in SARIF run properties); `verifyBenchmarkPayload()` recomputes and compares, so archived scores stop verifying once any probe changes, and pre-binding results without a hash never verify.
 
 All probes are strictly **benign and loopback-only (`127.0.0.1`)** with zero runtime external dependencies.
 

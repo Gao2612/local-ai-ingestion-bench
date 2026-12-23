@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +19,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-export const TOOL_VERSION = "0.8.0";
+export const TOOL_VERSION = "0.8.1";
 
 export interface IngestionAdapter {
   name?: string;
@@ -36,12 +37,72 @@ export interface BenchmarkPayload {
   version: string;
   target: string;
   timestamp: string;
+  /** SHA-256 binding this result to the exact corpus that produced it. */
+  corpusHash: string;
+  corpusFiles: number;
   passed: boolean;
   score: number;
   grade: "A" | "B" | "C" | "D" | "F";
   totalChecks: number;
   passedChecks: number;
   results: IngestionCheckResult[];
+}
+
+function listCorpusFiles(corpusDir: string, prefix = ""): string[] {
+  const entries = fs.readdirSync(path.join(corpusDir, prefix), { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      files.push(...listCorpusFiles(corpusDir, rel));
+    } else if (entry.isFile()) {
+      files.push(rel);
+    }
+  }
+  return files.sort();
+}
+
+/**
+ * SHA-256 over the corpus directory: for each file (sorted by relative path)
+ * the path and raw bytes are fed into the hash with NUL separators, so adding,
+ * removing, renaming, or editing any probe changes the digest. Benchmark
+ * results record this hash, binding an archived score to the exact corpus
+ * that produced it — once the corpus changes, old results no longer verify.
+ */
+export function computeCorpusHash(corpusDir: string = DEFAULT_CORPUS_DIR): { hash: string; files: number } {
+  const relPaths = listCorpusFiles(corpusDir);
+  const digest = crypto.createHash("sha256");
+  for (const rel of relPaths) {
+    digest.update(rel, "utf8");
+    digest.update("\0");
+    digest.update(fs.readFileSync(path.join(corpusDir, rel)));
+    digest.update("\0");
+  }
+  return { hash: digest.digest("hex"), files: relPaths.length };
+}
+
+/**
+ * Recomputes the corpus hash and checks it against the one recorded in an
+ * archived payload. Payloads without a recorded hash (produced before result
+ * binding existed) are unbound and never verify.
+ */
+export function verifyBenchmarkPayload(
+  payload: Partial<BenchmarkPayload>,
+  corpusDir: string = DEFAULT_CORPUS_DIR
+): { valid: boolean; reason: string; recordedHash?: string; currentHash: string } {
+  const { hash: currentHash } = computeCorpusHash(corpusDir);
+  if (!payload.corpusHash) {
+    return { valid: false, reason: "Payload has no corpus hash; result is unbound.", currentHash };
+  }
+  const valid = payload.corpusHash === currentHash;
+  return {
+    valid,
+    reason: valid
+      ? "Corpus hash matches; result was produced by the current corpus."
+      : "Corpus hash mismatch; corpus changed since this result was produced.",
+    recordedHash: payload.corpusHash,
+    currentHash
+  };
 }
 
 export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter> {
@@ -157,11 +218,14 @@ export async function runBenchmark(options?: {
     ];
 
     const { score, grade } = computeBenchmarkScore(results);
+    const corpus = computeCorpusHash(corpusDir);
     return {
       tool: "local-ai-ingestion-bench",
       version: TOOL_VERSION,
       target,
       timestamp: new Date().toISOString(),
+      corpusHash: corpus.hash,
+      corpusFiles: corpus.files,
       passed: results.every((r) => r.passed),
       score,
       grade,
@@ -180,6 +244,10 @@ export function formatSarif(payload: BenchmarkPayload): string {
     version: "2.1.0",
     runs: [
       {
+        properties: {
+          corpusHash: payload.corpusHash,
+          corpusFiles: payload.corpusFiles
+        },
         tool: {
           driver: {
             name: "local-ai-ingestion-bench",
