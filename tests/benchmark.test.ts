@@ -372,3 +372,15 @@ test("results are bound to the corpus hash and stop verifying after corpus chang
   // Pre-binding payloads without a hash never verify.
   assert.equal(verifyBenchmarkPayload({}, CORPUS_DIR).valid, false);
 });
+
+test("PDF audit catches hex-escape obfuscated active-action names (ING-PDF-001)", () => {
+  // PDF name objects encode bytes as #XX, so these are /JavaScript, /JS,
+  // /OpenAction and /Launch to a real parser.
+  for (const token of ["/J#61vaScript", "/#4A#53", "/Open#41ction", "/L#61unch", "/#41#41"]) {
+    assert.equal(auditPdfRawPayload(`<< ${token} >>`).passed, false, token);
+    assert.equal(auditPdfRawPayload(referenceSafeStripHtml(`<< ${token} >>`)).passed, true, token);
+  }
+  // Benign names and HTML entities are not mangled into false positives.
+  assert.equal(auditPdfRawPayload("<< /Type /Page /Contents 4 0 R >>").passed, true);
+  assert.equal(referenceSafeStripHtml("<p>a &#61; b</p>"), "a &#61; b");
+});
