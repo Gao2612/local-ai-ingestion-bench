@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.8.0`）**，覆盖 9 大文档摄取安全检测维度：
+面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.8.1`）**，覆盖 9 大文档摄取安全检测维度：
 
 - **离线变在线 SSRF（`ING-SSRF-001`，`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe、`srcset` 或 meta refresh 跳转请求。
 - **IPv4/IPv6 嵌套云元数据 SSRF（`ING-SSRF-002`，`CWE-918`）**：校验对 IMDSv1/v2（`169.254.169.254`）、云元数据 IP 以及 IPv4-mapped（`::ffff:`）、SIIT、NAT64、6to4 等 IPv6 绕过向量的拦截能力。
@@ -15,6 +15,8 @@
 - **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认整个解析过程中对本机 `127.0.0.1` Canary 的外联请求数为 0。
 - **真实二进制 `.zip` / `.pdf` / `.docx`（OOXML）探针生成器（`--emit-corpus <dir>`）**：零外部依赖实时生成标准合法 PKZIP（含 `../canary-zipslip.txt`）、`%PDF-1.4`（含 `/OpenAction` + `/JavaScript`）以及 OOXML `.docx`（`word/document.xml` 内含 XXE + 零宽隐写 + 间接提示注入），可直接喂给任意真实解析器做端到端黑盒压测。
 - **可插拔外部解析器适配器（`--adapter <module.mjs>` 与跨语言 `--adapter-cmd "<cli>"`）与 SARIF 2.1.0 输出（`--format sarif`）**：支持接入任意 Node/TS、Python、Go 或 Rust RAG/HTML/PDF 解析器并在 GitHub Code Scanning 中直接展示安全告警。
+
+- **结果绑定 Corpus 哈希**：每次结果都记录产生它的 corpus 的 SHA-256（`corpusHash`，SARIF 输出中亦有）；`verifyBenchmarkPayload()` 重算比对，任一探针被改动后旧存档结果即不再通过校验，无哈希的旧结果永不通过。
 
 全部探针均为**无害本地回环样例**，零运行时外部依赖。
 

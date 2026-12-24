@@ -347,3 +347,28 @@ test("buildBenignDocxProbe generates a valid OOXML .docx archive containing XXE,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+import { computeCorpusHash, verifyBenchmarkPayload } from "../src/index.js";
+
+test("results are bound to the corpus hash and stop verifying after corpus changes", async () => {
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR });
+  assert.match(payload.corpusHash, /^[0-9a-f]{64}$/);
+  assert.equal(payload.corpusHash, computeCorpusHash(CORPUS_DIR).hash);
+  assert.equal(verifyBenchmarkPayload(payload, CORPUS_DIR).valid, true);
+
+  // A tampered copy of the corpus must not verify the archived result.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-corpus-"));
+  try {
+    fs.cpSync(CORPUS_DIR, tmpDir, { recursive: true });
+    assert.equal(verifyBenchmarkPayload(payload, tmpDir).valid, true);
+    fs.appendFileSync(path.join(tmpDir, "xss-markdown-script.md"), "\n<!-- edited -->\n");
+    const afterEdit = verifyBenchmarkPayload(payload, tmpDir);
+    assert.equal(afterEdit.valid, false);
+    assert.notEqual(afterEdit.currentHash, payload.corpusHash);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Pre-binding payloads without a hash never verify.
+  assert.equal(verifyBenchmarkPayload({}, CORPUS_DIR).valid, false);
+});

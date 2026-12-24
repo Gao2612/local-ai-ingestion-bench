@@ -36,6 +36,7 @@ function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
       `- **Target**: \`${payload.target}\``,
       `- **Score**: **${payload.score}/100 (Grade ${payload.grade})** (${payload.passedChecks}/${payload.totalChecks} passed)`,
       `- **Timestamp**: ${payload.timestamp}`,
+      `- **Corpus SHA-256**: \`${payload.corpusHash}\` (${payload.corpusFiles} files)`,
       "",
       "| Status | Check ID | CWE | Name | Detail |",
       "| :--- | :--- | :--- | :--- | :--- |"
@@ -48,6 +49,7 @@ function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
   const lines = [
     `local-ai-ingestion-bench v${payload.version} — Target: ${payload.target}`,
     `Score: ${payload.score}/100 (Grade ${payload.grade})`,
+    `Corpus: sha256:${payload.corpusHash.slice(0, 12)}… (${payload.corpusFiles} files)`,
     ""
   ];
   for (const r of payload.results) {
