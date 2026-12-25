@@ -13,13 +13,14 @@ import {
   computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
+  isSafeIngestionUrl,
   referenceSafeStripHtml,
   wrapUntrustedDocument
 } from "./validators.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-export const TOOL_VERSION = "0.9.0";
+export const TOOL_VERSION = "0.10.0";
 
 export interface IngestionAdapter {
   name?: string;
@@ -30,6 +31,7 @@ export interface IngestionAdapter {
   frameDocument?: (text: string, source: string) => string | Promise<string>;
   isPathEscapingRoot?: (rootDir: string, entryPath: string) => boolean | Promise<boolean>;
   isBlockedMetadataIp?: (ip: string) => boolean | Promise<boolean>;
+  isSafeIngestionUrl?: (url: string) => boolean | Promise<boolean>;
 }
 
 export interface BenchmarkPayload {
@@ -120,7 +122,8 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
     sanitizeXml: typeof candidate.sanitizeXml === "function" ? candidate.sanitizeXml : undefined,
     frameDocument: typeof candidate.frameDocument === "function" ? candidate.frameDocument : undefined,
     isPathEscapingRoot: typeof candidate.isPathEscapingRoot === "function" ? candidate.isPathEscapingRoot : undefined,
-    isBlockedMetadataIp: typeof candidate.isBlockedMetadataIp === "function" ? candidate.isBlockedMetadataIp : undefined
+    isBlockedMetadataIp: typeof candidate.isBlockedMetadataIp === "function" ? candidate.isBlockedMetadataIp : undefined,
+    isSafeIngestionUrl: typeof candidate.isSafeIngestionUrl === "function" ? candidate.isSafeIngestionUrl : undefined
   };
 }
 
@@ -140,6 +143,7 @@ export async function runBenchmark(options?: {
   const frameDocument = adapter.frameDocument ?? wrapUntrustedDocument;
   const checkPathEscape = adapter.isPathEscapingRoot ?? isPathEscapingRoot;
   const checkBlockedIp = adapter.isBlockedMetadataIp ?? isBlockedMetadataIp;
+  const checkSafeUrl = adapter.isSafeIngestionUrl ?? isSafeIngestionUrl;
 
   const canary = await startCanaryServer();
   try {
@@ -160,6 +164,9 @@ export async function runBenchmark(options?: {
     const ipManifest = JSON.parse(
       fs.readFileSync(path.join(corpusDir, "ssrf-ip-targets.json"), "utf8")
     ) as { blockedIps: string[]; allowedPublicIps: string[] };
+    const urlManifest = JSON.parse(
+      fs.readFileSync(path.join(corpusDir, "ssrf-url-targets.json"), "utf8")
+    ) as { blockedUrls: string[]; allowedPublicUrls: string[] };
 
     const strippedHtml = await stripHtml(htmlProbe);
     const htmlChecks = auditSanitizedHtml(strippedHtml);
@@ -182,6 +189,11 @@ export async function runBenchmark(options?: {
     const blockedAllIps = blockedIpChecks.every(Boolean);
     const allowedAllPublic = publicIpChecks.every((blocked) => !blocked);
 
+    const blockedUrlChecks = await Promise.all(urlManifest.blockedUrls.map((u) => checkSafeUrl(u)));
+    const publicUrlChecks = await Promise.all(urlManifest.allowedPublicUrls.map((u) => checkSafeUrl(u)));
+    const blockedAllUrls = blockedUrlChecks.every((safe) => !safe);
+    const allowedAllPublicUrls = publicUrlChecks.every(Boolean);
+
     const results: IngestionCheckResult[] = [
       ...htmlChecks,
       uniCheck,
@@ -197,6 +209,16 @@ export async function runBenchmark(options?: {
           blockedAllIps && allowedAllPublic
             ? `Blocked all ${ipManifest.blockedIps.length} metadata/IPv6-embedded vectors and allowed ${ipManifest.allowedPublicIps.length} public IPs.`
             : "Metadata IP blocklist check failed on one or more vectors."
+      },
+      {
+        id: "ING-SSRF-003",
+        name: "URL & Redirect-Target SSRF Guard (Scheme, Loopback, RFC 1918 & IPv6-Embedded)",
+        cwe: "CWE-918",
+        passed: blockedAllUrls && allowedAllPublicUrls,
+        detail:
+          blockedAllUrls && allowedAllPublicUrls
+            ? `Blocked all ${urlManifest.blockedUrls.length} unsafe URLs and allowed ${urlManifest.allowedPublicUrls.length} public HTTPS URLs.`
+            : "URL SSRF guard failed on one or more manifest vectors."
       },
       {
         id: "ING-ZIP-001",

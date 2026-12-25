@@ -126,6 +126,10 @@ export function createSubprocessAdapter(commandOrArgs: string | string[], timeou
     isBlockedMetadataIp: async (ip) => {
       const res = await invokeSubprocessHook<boolean>(parts, { hook: "isBlockedMetadataIp", ip }, timeoutMs);
       return res.supported ? Boolean(res.value) : false;
+    },
+    isSafeIngestionUrl: async (url) => {
+      const res = await invokeSubprocessHook<boolean>(parts, { hook: "isSafeIngestionUrl", url }, timeoutMs);
+      return res.supported ? Boolean(res.value) : true;
     }
   };
 }

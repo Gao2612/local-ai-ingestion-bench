@@ -2,10 +2,11 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite (`v0.9.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 9 ingestion security vectors:
+A **defensive, loopback-only canary benchmark suite (`v0.10.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 10 ingestion security vectors:
 
 - **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
-- **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`), SIIT, NAT64, and 6to4 IPv6 bypasses.
+- **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`, bracketed & hex), SIIT, IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`), and 6to4 IPv6 bypasses.
+- **URL & Redirect-Target SSRF Guard (`ING-SSRF-003`, `CWE-918`)**: Verifies URL validators reject non-HTTP(S) schemes (`file://`, `gopher://`), embedded credentials, loopback, RFC 1918, local domains (`.local`/`.internal`), and IPv6-embedded private IPv4 targets while permitting public HTTPS URLs.
 - **Active HTML/SVG Rendering XSS (`ING-XSS-001`, `CWE-79`)**: Verifies stripping of `<script>`, `<iframe>`, `<foreignObject>`, inline event handlers, and entity-encoded / whitespace-smuggled `javascript:` links.
 - **Invisible Unicode / Bidi Smuggling (`ING-UNI-001`, `CWE-116`)**: Verifies whether RAG text chunkers strip zero-width, BOM, soft hyphen, Unicode Tag-block, and bidirectional Trojan Source control characters.
 - **PDF Active Action Stripping (`ING-PDF-001`, `CWE-94`)**: Verifies extraction pipelines strip `/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, and `/AA` directives, including `#XX` hex-escape obfuscations such as `/J#61vaScript`.
@@ -34,7 +35,7 @@ npx github:Gao2612/local-ai-ingestion-bench --self-test --format sarif --output 
 
 ## Benchmarking Your Own Parser (`--adapter`)
 
-Create an ES module (`my-adapter.mjs`) exporting any subset of hooks (`stripHtml`, `sanitizeRagChunk`, `sanitizePdfText`, `frameDocument`, `isPathEscapingRoot`, `isBlockedMetadataIp`):
+Create an ES module (`my-adapter.mjs`) exporting any subset of hooks (`stripHtml`, `sanitizeRagChunk`, `sanitizePdfText`, `sanitizeXml`, `frameDocument`, `isPathEscapingRoot`, `isBlockedMetadataIp`, `isSafeIngestionUrl`):
 
 ```js
 // my-adapter.mjs
@@ -59,7 +60,7 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.9.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.10.0
   with:
     adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
     format: "sarif"
@@ -82,7 +83,7 @@ npm run bench:demo
 ## CLI Usage
 
 ```bash
-# Self-test reference pipeline (0-100 score, A-F grade, 8/8 checks)
+# Self-test reference pipeline (0-100 score, A-F grade, 10/10 checks)
 node dist/cli.js --self-test
 
 # Benchmark an external parser adapter and export JSON/Markdown/SARIF

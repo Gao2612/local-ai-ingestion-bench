@@ -226,16 +226,18 @@ function parseIpv6Groups(ip: string): number[] | null {
 /**
  * Checks whether an IP literal targets link-local or cloud metadata endpoints,
  * including IPv4-mapped (::ffff:0:0/96), SIIT IPv4-translated (::ffff:0:0:0/96),
- * NAT64 (64:ff9b::/96), and 6to4 (2002::/16) IPv6 embeddings (CWE-918).
+ * IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::/96 & 64:ff9b:1::/48), and
+ * 6to4 (2002::/16) IPv6 embeddings (CWE-918).
  */
 export function isBlockedMetadataIp(ip: string): boolean {
-  const kind = net.isIP(ip);
+  const normalized = ip.trim().replace(/^\[|\]$/g, "");
+  const kind = net.isIP(normalized);
   if (kind === 4) {
-    const [a, b] = ip.split(".").map(Number);
-    return (a === 169 && b === 254) || METADATA_IPV4.has(ip);
+    const [a, b] = normalized.split(".").map(Number);
+    return (a === 169 && b === 254) || METADATA_IPV4.has(normalized);
   }
   if (kind !== 6) return false;
-  const g = parseIpv6Groups(ip);
+  const g = parseIpv6Groups(normalized);
   if (!g) return false;
   const decodePair = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
   // ::ffff:0:0/96 (IPv4-mapped)
@@ -246,9 +248,16 @@ export function isBlockedMetadataIp(ip: string): boolean {
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
     return isBlockedMetadataIp(decodePair(g[6], g[7]));
   }
-  // 64:ff9b::/96 (RFC 6052 NAT64 well-known prefix)
-  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+  // ::a.b.c.d (RFC 4291 IPv4-compatible IPv6)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && (g[6] !== 0 || g[7] > 1)) {
     return isBlockedMetadataIp(decodePair(g[6], g[7]));
+  }
+  // 64:ff9b::/96 (RFC 6052 NAT64 well-known) & 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+  if (g[0] === 0x64 && g[1] === 0xff9b) {
+    if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return isBlockedMetadataIp(decodePair(g[6], g[7]));
+    }
+    if (g[2] === 1) return true;
   }
   // 2002::/16 (RFC 3056 6to4)
   if (g[0] === 0x2002) {
@@ -257,6 +266,84 @@ export function isBlockedMetadataIp(ip: string): boolean {
   // fe80::/10 (IPv6 link-local) & fd00:ec2::254 (AWS IPv6 IMDS)
   if ((g[0] & 0xffc0) === 0xfe80) return true;
   return g[0] === 0xfd00 && g[1] === 0xec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x254;
+}
+
+function isNonPublicIpv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224 ||
+    METADATA_IPV4.has(ip)
+  );
+}
+
+function isNonPublicIp(ip: string): boolean {
+  const normalized = ip.trim().replace(/^\[|\]$/g, "");
+  const kind = net.isIP(normalized);
+  if (kind === 4) return isNonPublicIpv4(normalized);
+  if (kind !== 6) return false;
+  if (isBlockedMetadataIp(normalized)) return true;
+  const g = parseIpv6Groups(normalized);
+  if (!g) return true;
+  const decodePair = (hi: number, lo: number) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  const zeroRange = (from: number, to: number) => g.slice(from, to).every((x) => x === 0);
+  if (zeroRange(0, 6)) return true; // ::, ::1, IPv4-compatible ::a.b.c.d
+  if (zeroRange(0, 5) && g[5] === 0xffff) return isNonPublicIpv4(decodePair(g[6], g[7]));
+  if (zeroRange(0, 4) && g[4] === 0xffff && g[5] === 0) return isNonPublicIpv4(decodePair(g[6], g[7]));
+  if (g[0] === 0x64 && g[1] === 0xff9b) {
+    return zeroRange(2, 6) ? isNonPublicIpv4(decodePair(g[6], g[7])) : true;
+  }
+  if (g[0] === 0x2002) return isNonPublicIpv4(decodePair(g[1], g[2]));
+  return (
+    (g[0] & 0xfe00) === 0xfc00 || // fc00::/7 ULA
+    (g[0] & 0xffc0) === 0xfe80 || // fe80::/10 link-local
+    (g[0] & 0xffc0) === 0xfec0 || // fec0::/10 site-local
+    (g[0] & 0xff00) === 0xff00 || // ff00::/8 multicast
+    (g[0] === 0x2001 && g[1] === 0) || // 2001::/32 Teredo
+    (g[0] === 0x2001 && g[1] === 0xdb8) || // documentation
+    (g[0] === 0x100 && zeroRange(1, 4)) // 100::/64 discard
+  );
+}
+
+/**
+ * Validates that an ingestion or redirect target URL uses HTTP(S) without embedded
+ * credentials and does not point to loopback, RFC 1918, local-domain, cloud metadata,
+ * or IPv6-embedded private IPv4 destinations (CWE-918).
+ */
+export function isSafeIngestionUrl(rawUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return false;
+  }
+  if (net.isIP(host) !== 0 && isNonPublicIp(host)) {
+    return false;
+  }
+  return true;
 }
 
 /**

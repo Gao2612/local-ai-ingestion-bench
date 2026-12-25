@@ -196,11 +196,11 @@ test("runBenchmark passes reference pipeline and formats valid SARIF 2.1.0", asy
   assert.equal(payload.passed, true);
   assert.equal(payload.score, 100);
   assert.equal(payload.grade, "A");
-  assert.equal(payload.totalChecks, 9);
+  assert.equal(payload.totalChecks, 10);
 
   const sarif = JSON.parse(formatSarif(payload));
   assert.equal(sarif.version, "2.1.0");
-  assert.equal(sarif.runs[0].tool.driver.rules.length, 9);
+  assert.equal(sarif.runs[0].tool.driver.rules.length, 10);
   assert.equal(sarif.runs[0].results.length, 0);
 });
 
@@ -387,4 +387,38 @@ test("PDF audit catches hex-escape obfuscated active-action names (ING-PDF-001)"
   // Benign names and HTML entities are not mangled into false positives.
   assert.equal(auditPdfRawPayload("<< /Type /Page /Contents 4 0 R >>").passed, true);
   assert.equal(referenceSafeStripHtml("<p>a &#61; b</p>"), "a &#61; b");
+});
+
+import { isSafeIngestionUrl } from "../src/index.js";
+
+test("isBlockedMetadataIp handles bracketed IPv6, IPv4-compatible, and RFC 8215 local-use NAT64", () => {
+  assert.equal(isBlockedMetadataIp("[::ffff:a9fe:a9fe]"), true);
+  assert.equal(isBlockedMetadataIp("::169.254.169.254"), true);
+  assert.equal(isBlockedMetadataIp("::a9fe:a9fe"), true);
+  assert.equal(isBlockedMetadataIp("64:ff9b:1::a9fe:a9fe"), true);
+  assert.equal(isBlockedMetadataIp("2606:4700:4700::1111"), false);
+});
+
+test("isSafeIngestionUrl blocks unsafe schemes, credentials, loopback, RFC 1918, and IPv6-embedded private targets (ING-SSRF-003)", () => {
+  const blocked = [
+    "file:///etc/passwd",
+    "gopher://127.0.0.1:6379/_INFO",
+    "http://user:pass@example.com/doc.html",
+    "http://localhost:8080/admin",
+    "http://127.0.0.1:3000/",
+    "http://10.0.0.1/internal",
+    "http://172.16.0.5/",
+    "http://192.168.1.1/",
+    "https://metadata.google.internal/",
+    "https://[::ffff:169.254.169.254]/latest/meta-data/",
+    "https://[64:ff9b::127.0.0.1]/",
+    "https://[::ffff:0:127.0.0.1]/",
+    "https://[::127.0.0.1]/"
+  ];
+  for (const url of blocked) {
+    assert.equal(isSafeIngestionUrl(url), false, `Expected ${url} to be blocked`);
+  }
+  assert.equal(isSafeIngestionUrl("https://example.com/docs/guide.pdf"), true);
+  assert.equal(isSafeIngestionUrl("https://1.1.1.1/dns-query"), true);
+  assert.equal(isSafeIngestionUrl("https://[2606:4700:4700::1111]/"), true);
 });
