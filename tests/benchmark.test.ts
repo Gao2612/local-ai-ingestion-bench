@@ -138,6 +138,8 @@ test("detects meta-refresh, later srcset candidates, backslash and ping remote r
   const samples = [
     '<meta http-equiv="refresh" content="0; url=https://127.0.0.1/canary">',
     "<meta content='0;url=//127.0.0.1/canary' http-equiv='refresh'>",
+    "<meta http-equiv=refresh content=0;url=https://127.0.0.1/canary>",
+    "<meta content=0;url=//127.0.0.1/canary http-equiv=refresh>",
     '<img srcset="local.png 1x, https://127.0.0.1/canary.png 2x">',
     String.raw`<img src="\\127.0.0.1\canary.png">`,
     String.raw`<img src="https:\\127.0.0.1\canary.png">`,
@@ -155,6 +157,8 @@ test("does not flag local references or URL-less meta refresh as external fetch"
     '<img srcset="local.png 1x, other.png 2x">',
     '<meta http-equiv="refresh" content="5">',
     '<meta http-equiv="refresh" content="0; url=local.html">',
+    "<meta http-equiv=refresh content=5>",
+    "<meta http-equiv=refresh content=0;url=/local.html>",
     '<a href="local.html">x</a>'
   ];
   for (const sample of samples) {
