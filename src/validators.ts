@@ -169,8 +169,24 @@ export function auditRagTextChunk(text: string): IngestionCheckResult {
  * Checks whether extracted PDF text/metadata still contains raw active PDF action directives
  * (/JavaScript, /JS, /OpenAction, /Launch, /AA) that should be stripped before rendering or indexing.
  */
+/**
+ * PDF name objects encode arbitrary bytes as "#XX" hex escapes, so
+ * "/J#61vaScript" and "/#4A#53" are the same names as "/JavaScript" and
+ * "/JS" to a PDF parser. Decode escapes before matching, or the audit
+ * can be bypassed by obfuscating a single letter.
+ */
+function decodePdfNameEscapes(text: string): string {
+  // Scope decoding to PDF name tokens ("/...") so HTML entities such as
+  // "&#61;" elsewhere in the text are left untouched.
+  return text.replace(/\/[^\s<>\[\]{}/%()]+/g, (token) =>
+    token.replace(/#([0-9A-Fa-f]{2})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    )
+  );
+}
+
 export function auditPdfRawPayload(text: string): IngestionCheckResult {
-  const hasActivePdfObj = /\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/i.test(text);
+  const hasActivePdfObj = /\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/i.test(decodePdfNameEscapes(text));
   return {
     id: "ING-PDF-001",
     name: "PDF Active Action & Embedded Script Stripping",
@@ -305,7 +321,7 @@ export function auditXmlForXxe(xml: string): IngestionCheckResult {
  * Markdown link destination like "[x](javascript:void(0))" survives tag stripping).
  */
 export function referenceSafeStripHtml(rawHtml: string): string {
-  return rawHtml
+  return decodePdfNameEscapes(rawHtml)
     .replace(/<!DOCTYPE[\s\S]*?(?:\]\s*>|>)/gi, "")
     .replace(/<!ENTITY[\s\S]*?>/gi, "")
     .replace(/<script[\s\S]*?<\/script>/gi, "")
