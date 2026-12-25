@@ -47,6 +47,8 @@ export default {
 };
 ```
 
+Checks for hooks your adapter leaves out are reported as `NOT TESTED`. They never pass, count against the score, and make the run exit non-zero, so the example above scores 36/100 at most even when both hooks are perfect. The built-in reference helpers are only used by `--self-test`.
+
 Run the benchmark against your ESM adapter or cross-language CLI command (Python/Go/Rust via JSON stdin → stdout):
 
 ```bash

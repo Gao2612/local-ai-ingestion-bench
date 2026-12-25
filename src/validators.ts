@@ -6,6 +6,8 @@ export interface IngestionCheckResult {
   name: string;
   cwe: string;
   passed: boolean;
+  /** false when the adapter does not implement the hook this check needs; such a check never passes. */
+  tested?: boolean;
   detail: string;
 }
 

@@ -434,3 +434,42 @@ test("auditSanitizedMarkdown catches remote image exfiltration and javascript: l
   assert.equal(auditSanitizedMarkdown("[click](data:text/html,<script>alert(1)</script>)").passed, false);
   assert.equal(auditSanitizedMarkdown(referenceSafeSanitizeMarkdown(rawMd)).passed, true);
 });
+
+import { isPathEscapingRoot as referencePathCheck } from "../src/index.js";
+
+test("an adapter that implements no hooks scores 0, not 100", async () => {
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: { name: "does-nothing" } });
+  assert.equal(payload.passed, false);
+  assert.equal(payload.score, 0);
+  assert.equal(payload.grade, "F");
+  assert.equal(payload.untestedChecks, payload.totalChecks);
+
+  const sarif = JSON.parse(formatSarif(payload));
+  assert.equal(sarif.runs[0].results.length, payload.totalChecks);
+  assert.ok(sarif.runs[0].results.every((r: { level: string }) => r.level === "warning"));
+});
+
+test("reference helpers never stand in for hooks a partial adapter leaves out", async () => {
+  const payload = await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: { name: "readme-example", stripHtml: referenceSafeStripHtml, isBlockedMetadataIp }
+  });
+  const ids = (match: (r: (typeof payload.results)[number]) => boolean) =>
+    payload.results.filter(match).map((r) => r.id).sort();
+  assert.deepEqual(ids((r) => r.passed), ["ING-CANARY-001", "ING-SSRF-001", "ING-SSRF-002", "ING-XSS-001"]);
+  assert.equal(payload.score, 36);
+  assert.equal(payload.passed, false);
+  assert.equal(payload.untestedChecks, 7);
+  assert.ok(payload.results.filter((r) => !r.passed).every((r) => r.tested === false && /^Not tested/.test(r.detail)));
+});
+
+test("zero-egress is not claimed when no hook ever saw a canary URL", async () => {
+  const payload = await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: { name: "zip-only", isPathEscapingRoot: referencePathCheck }
+  });
+  assert.equal(payload.results.find((r) => r.id === "ING-ZIP-001")?.passed, true);
+  const canary = payload.results.find((r) => r.id === "ING-CANARY-001");
+  assert.equal(canary?.passed, false);
+  assert.equal(canary?.tested, false);
+});

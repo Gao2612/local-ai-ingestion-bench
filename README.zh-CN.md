@@ -47,6 +47,8 @@ export default {
 };
 ```
 
+适配器没有实现的钩子，对应检查会标为 `NOT TESTED`：不算通过、计入总分，并让命令返回非零退出码。因此上面的示例即使两个钩子都完美，最高也只有 36/100。内置参考实现只用于 `--self-test`。
+
 对自定义 ESM 适配器或跨语言子进程命令（Python/Go/Rust 通过 JSON stdin → stdout 交互）执行评测：
 
 ```bash

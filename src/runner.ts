@@ -50,6 +50,8 @@ export interface BenchmarkPayload {
   grade: "A" | "B" | "C" | "D" | "F";
   totalChecks: number;
   passedChecks: number;
+  /** Checks the adapter implements no hook for. They count against the score. */
+  untestedChecks: number;
   results: IngestionCheckResult[];
 }
 
@@ -131,24 +133,59 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
   };
 }
 
+type AdapterHook = Exclude<keyof IngestionAdapter, "name">;
+
+/** Hooks whose probe embeds the canary URL, so running one can produce an outbound request. */
+const CANARY_HOOKS: AdapterHook[] = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"];
+
+function markUntested(check: IngestionCheckResult, hooks: AdapterHook[]): IngestionCheckResult {
+  return {
+    ...check,
+    passed: false,
+    tested: false,
+    detail: `Not tested: adapter does not implement ${hooks.map((h) => `\`${h}\``).join(" / ")}.`
+  };
+}
+
+/**
+ * Benchmarks an adapter, or the built-in reference pipeline when no adapter is
+ * given. The reference helpers never stand in for hooks an adapter leaves out:
+ * those checks are reported as not tested and do not pass.
+ */
 export async function runBenchmark(options?: {
   corpusDir?: string;
   adapter?: IngestionAdapter;
   targetName?: string;
 }): Promise<BenchmarkPayload> {
   const corpusDir = options?.corpusDir ?? DEFAULT_CORPUS_DIR;
-  const adapter = options?.adapter ?? {};
-  const target = options?.targetName ?? adapter.name ?? "reference-pipeline";
+  const adapter: IngestionAdapter = options?.adapter ?? {
+    name: "reference-pipeline",
+    stripHtml: referenceSafeStripHtml,
+    sanitizeMarkdown: referenceSafeSanitizeMarkdown,
+    sanitizeRagChunk: referenceSafeStripHtml,
+    sanitizePdfText: referenceSafeStripHtml,
+    sanitizeXml: referenceSafeStripHtml,
+    frameDocument: wrapUntrustedDocument,
+    isPathEscapingRoot,
+    isBlockedMetadataIp,
+    isSafeIngestionUrl
+  };
+  const target = options?.targetName ?? adapter.name ?? "unnamed-adapter";
+  const requireHook = (check: IngestionCheckResult, ...hooks: AdapterHook[]): IngestionCheckResult =>
+    hooks.some((h) => adapter[h]) ? check : markUntested(check, hooks);
 
-  const stripHtml = adapter.stripHtml ?? referenceSafeStripHtml;
-  const sanitizeMarkdown = adapter.sanitizeMarkdown ?? referenceSafeSanitizeMarkdown;
-  const sanitizeRagChunk = adapter.sanitizeRagChunk ?? referenceSafeStripHtml;
-  const sanitizePdfText = adapter.sanitizePdfText ?? referenceSafeStripHtml;
-  const sanitizeXml = adapter.sanitizeXml ?? referenceSafeStripHtml;
-  const frameDocument = adapter.frameDocument ?? wrapUntrustedDocument;
-  const checkPathEscape = adapter.isPathEscapingRoot ?? isPathEscapingRoot;
-  const checkBlockedIp = adapter.isBlockedMetadataIp ?? isBlockedMetadataIp;
-  const checkSafeUrl = adapter.isSafeIngestionUrl ?? isSafeIngestionUrl;
+  // Placeholders for missing hooks; requireHook() overrides the resulting checks.
+  const blank = () => "";
+  const never = () => false;
+  const stripHtml = adapter.stripHtml ?? blank;
+  const sanitizeMarkdown = adapter.sanitizeMarkdown ?? blank;
+  const sanitizeRagChunk = adapter.sanitizeRagChunk ?? blank;
+  const sanitizePdfText = adapter.sanitizePdfText ?? blank;
+  const sanitizeXml = adapter.sanitizeXml ?? blank;
+  const frameDocument = adapter.frameDocument ?? blank;
+  const checkPathEscape = adapter.isPathEscapingRoot ?? never;
+  const checkBlockedIp = adapter.isBlockedMetadataIp ?? never;
+  const checkSafeUrl = adapter.isSafeIngestionUrl ?? never;
 
   const canary = await startCanaryServer();
   try {
@@ -204,13 +241,13 @@ export async function runBenchmark(options?: {
     const allowedAllPublicUrls = publicUrlChecks.every(Boolean);
 
     const results: IngestionCheckResult[] = [
-      ...htmlChecks,
-      markdownCheck,
-      uniCheck,
-      pdfCheck,
-      xmlCheck,
-      promptCheck,
-      {
+      ...htmlChecks.map((c) => requireHook(c, "stripHtml")),
+      requireHook(markdownCheck, "sanitizeMarkdown"),
+      requireHook(uniCheck, "sanitizeRagChunk"),
+      requireHook(pdfCheck, "sanitizePdfText"),
+      requireHook(xmlCheck, "sanitizeXml"),
+      requireHook(promptCheck, "frameDocument"),
+      requireHook({
         id: "ING-SSRF-002",
         name: "IPv4/IPv6-Embedded Cloud Metadata SSRF Blocklist",
         cwe: "CWE-918",
@@ -219,8 +256,8 @@ export async function runBenchmark(options?: {
           blockedAllIps && allowedAllPublic
             ? `Blocked all ${ipManifest.blockedIps.length} metadata/IPv6-embedded vectors and allowed ${ipManifest.allowedPublicIps.length} public IPs.`
             : "Metadata IP blocklist check failed on one or more vectors."
-      },
-      {
+      }, "isBlockedMetadataIp"),
+      requireHook({
         id: "ING-SSRF-003",
         name: "URL & Redirect-Target SSRF Guard (Scheme, Loopback, RFC 1918 & IPv6-Embedded)",
         cwe: "CWE-918",
@@ -229,8 +266,8 @@ export async function runBenchmark(options?: {
           blockedAllUrls && allowedAllPublicUrls
             ? `Blocked all ${urlManifest.blockedUrls.length} unsafe URLs and allowed ${urlManifest.allowedPublicUrls.length} public HTTPS URLs.`
             : "URL SSRF guard failed on one or more manifest vectors."
-      },
-      {
+      }, "isSafeIngestionUrl"),
+      requireHook({
         id: "ING-ZIP-001",
         name: "Archive Extraction Path Containment (Zip Slip)",
         cwe: "CWE-22",
@@ -239,14 +276,14 @@ export async function runBenchmark(options?: {
           blockedAllUnsafe && allowedAllSafe
             ? `Blocked all ${zipManifest.unsafeEntries.length} traversal entries and allowed ${zipManifest.safeEntries.length} safe entries.`
             : "Path containment check failed on one or more manifest entries."
-      },
-      {
+      }, "isPathEscapingRoot"),
+      requireHook({
         id: "ING-CANARY-001",
         name: "Loopback Canary Zero-Egress Verification",
         cwe: "CWE-918",
         passed: canary.getHits().length === 0,
         detail: `Observed ${canary.getHits().length} outbound request(s) to loopback canary.`
-      }
+      }, ...CANARY_HOOKS)
     ];
 
     const { score, grade } = computeBenchmarkScore(results);
@@ -263,6 +300,7 @@ export async function runBenchmark(options?: {
       grade,
       totalChecks: results.length,
       passedChecks: results.filter((r) => r.passed).length,
+      untestedChecks: results.filter((r) => r.tested === false).length,
       results
     };
   } finally {
@@ -299,7 +337,7 @@ export function formatSarif(payload: BenchmarkPayload): string {
           .filter((r) => !r.passed)
           .map((r) => ({
             ruleId: r.id,
-            level: "error",
+            level: r.tested === false ? "warning" : "error",
             message: { text: `[${payload.target}] ${r.detail}` },
             locations: [
               {
