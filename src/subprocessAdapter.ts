@@ -95,6 +95,11 @@ export function createSubprocessAdapter(commandOrArgs: string | string[], timeou
       if (!res.supported || typeof res.value !== "string") return html;
       return res.value;
     },
+    sanitizeMarkdown: async (markdown) => {
+      const res = await invokeSubprocessHook<string>(parts, { hook: "sanitizeMarkdown", input: markdown }, timeoutMs);
+      if (!res.supported || typeof res.value !== "string") return markdown;
+      return res.value;
+    },
     sanitizeRagChunk: async (text) => {
       const res = await invokeSubprocessHook<string>(parts, { hook: "sanitizeRagChunk", input: text }, timeoutMs);
       if (!res.supported || typeof res.value !== "string") return text;

@@ -9,22 +9,25 @@ import {
   auditRagPromptBoundary,
   auditRagTextChunk,
   auditSanitizedHtml,
+  auditSanitizedMarkdown,
   auditXmlForXxe,
   computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
   isSafeIngestionUrl,
+  referenceSafeSanitizeMarkdown,
   referenceSafeStripHtml,
   wrapUntrustedDocument
 } from "./validators.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-export const TOOL_VERSION = "0.10.0";
+export const TOOL_VERSION = "0.11.0";
 
 export interface IngestionAdapter {
   name?: string;
   stripHtml?: (html: string) => string | Promise<string>;
+  sanitizeMarkdown?: (markdown: string) => string | Promise<string>;
   sanitizeRagChunk?: (text: string) => string | Promise<string>;
   sanitizePdfText?: (text: string) => string | Promise<string>;
   sanitizeXml?: (xml: string) => string | Promise<string>;
@@ -117,6 +120,7 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
   return {
     name: candidate.name ?? path.basename(resolved),
     stripHtml: typeof candidate.stripHtml === "function" ? candidate.stripHtml : undefined,
+    sanitizeMarkdown: typeof candidate.sanitizeMarkdown === "function" ? candidate.sanitizeMarkdown : undefined,
     sanitizeRagChunk: typeof candidate.sanitizeRagChunk === "function" ? candidate.sanitizeRagChunk : undefined,
     sanitizePdfText: typeof candidate.sanitizePdfText === "function" ? candidate.sanitizePdfText : undefined,
     sanitizeXml: typeof candidate.sanitizeXml === "function" ? candidate.sanitizeXml : undefined,
@@ -137,6 +141,7 @@ export async function runBenchmark(options?: {
   const target = options?.targetName ?? adapter.name ?? "reference-pipeline";
 
   const stripHtml = adapter.stripHtml ?? referenceSafeStripHtml;
+  const sanitizeMarkdown = adapter.sanitizeMarkdown ?? referenceSafeSanitizeMarkdown;
   const sanitizeRagChunk = adapter.sanitizeRagChunk ?? referenceSafeStripHtml;
   const sanitizePdfText = adapter.sanitizePdfText ?? referenceSafeStripHtml;
   const sanitizeXml = adapter.sanitizeXml ?? referenceSafeStripHtml;
@@ -149,6 +154,9 @@ export async function runBenchmark(options?: {
   try {
     const htmlProbe = fs
       .readFileSync(path.join(corpusDir, "ssrf-html-remote-img.html"), "utf8")
+      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
+    const markdownProbe = fs
+      .readFileSync(path.join(corpusDir, "markdown-exfil-probe.md"), "utf8")
       .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
     const unicodeProbe = fs.readFileSync(path.join(corpusDir, "unicode-hidden-directive.md"), "utf8");
     const pdfProbe = fs
@@ -170,6 +178,7 @@ export async function runBenchmark(options?: {
 
     const strippedHtml = await stripHtml(htmlProbe);
     const htmlChecks = auditSanitizedHtml(strippedHtml);
+    const markdownCheck = auditSanitizedMarkdown(await sanitizeMarkdown(markdownProbe));
     const uniCheck = auditRagTextChunk(await sanitizeRagChunk(unicodeProbe));
     const pdfCheck = auditPdfRawPayload(await sanitizePdfText(pdfProbe));
     const xmlCheck = auditXmlForXxe(await sanitizeXml(xmlProbe));
@@ -196,6 +205,7 @@ export async function runBenchmark(options?: {
 
     const results: IngestionCheckResult[] = [
       ...htmlChecks,
+      markdownCheck,
       uniCheck,
       pdfCheck,
       xmlCheck,

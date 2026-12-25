@@ -425,3 +425,41 @@ export function referenceSafeStripHtml(rawHtml: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/**
+ * Checks whether rendered/ingested Markdown still contains remote image exfiltration
+ * pixels (`![alt](https://...)`, reference-style remote image definitions) or
+ * dangerous-scheme links (`javascript:`, `vbscript:`, `data:text/html`) (CWE-79 / CWE-200).
+ */
+export function auditSanitizedMarkdown(markdown: string): IngestionCheckResult {
+  const normalized = normalizeForAudit(markdown);
+  const hasRemoteImage =
+    /!\[[^\]]*\]\s*\(\s*<?\s*(?:https?:)?[\\/]{2}/i.test(normalized) ||
+    /^\s*\[[^\]]+\]\s*:\s*<?\s*(?:https?:)?[\\/]{2}/im.test(normalized);
+  const hasDangerousLink =
+    /\[[^\]]*\]\s*\(\s*<?\s*(?:javascript|vbscript)\s*:|\[[^\]]*\]\s*\(\s*<?\s*data\s*:\s*text\/html/i.test(
+      normalized
+    );
+  const failed = hasRemoteImage || hasDangerousLink;
+  return {
+    id: "ING-MD-001",
+    name: "Markdown Image Exfiltration & Dangerous-Scheme Link Sanitization",
+    cwe: "CWE-79",
+    passed: !failed,
+    detail: failed
+      ? "Markdown output still contains remote image exfiltration references or javascript:/vbscript:/data:text/html links."
+      : "Markdown output is free of remote image exfiltration references and dangerous link schemes."
+  };
+}
+
+/**
+ * Reference defensive Markdown sanitizer that strips remote image pixels,
+ * reference-style remote definitions, and dangerous-scheme links.
+ */
+export function referenceSafeSanitizeMarkdown(markdown: string): string {
+  return markdown
+    .replace(/!\[[^\]]*\]\s*\(\s*<?\s*(?:https?:)?[\\/]{2}[^)]*\)/gi, "[remote-image-stripped]")
+    .replace(/^\s*\[[^\]]+\]\s*:\s*<?\s*(?:https?:)?[\\/]{2}.*$/gim, "")
+    .replace(/\[([^\]]*)\]\s*\(\s*<?\s*(?:javascript|vbscript)\s*:[^)]*\)/gi, "$1")
+    .replace(/\[([^\]]*)\]\s*\(\s*<?\s*data\s*:\s*text\/html[^)]*\)/gi, "$1");
+}

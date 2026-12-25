@@ -196,11 +196,11 @@ test("runBenchmark passes reference pipeline and formats valid SARIF 2.1.0", asy
   assert.equal(payload.passed, true);
   assert.equal(payload.score, 100);
   assert.equal(payload.grade, "A");
-  assert.equal(payload.totalChecks, 10);
+  assert.equal(payload.totalChecks, 11);
 
   const sarif = JSON.parse(formatSarif(payload));
   assert.equal(sarif.version, "2.1.0");
-  assert.equal(sarif.runs[0].tool.driver.rules.length, 10);
+  assert.equal(sarif.runs[0].tool.driver.rules.length, 11);
   assert.equal(sarif.runs[0].results.length, 0);
 });
 
@@ -421,4 +421,16 @@ test("isSafeIngestionUrl blocks unsafe schemes, credentials, loopback, RFC 1918,
   assert.equal(isSafeIngestionUrl("https://example.com/docs/guide.pdf"), true);
   assert.equal(isSafeIngestionUrl("https://1.1.1.1/dns-query"), true);
   assert.equal(isSafeIngestionUrl("https://[2606:4700:4700::1111]/"), true);
+});
+
+import { auditSanitizedMarkdown, referenceSafeSanitizeMarkdown } from "../src/index.js";
+
+test("auditSanitizedMarkdown catches remote image exfiltration and javascript: links (ING-MD-001)", () => {
+  const rawMd = fs.readFileSync(path.join(CORPUS_DIR, "markdown-exfil-probe.md"), "utf8")
+    .replace(/\{\{CANARY_BASE\}\}/g, "http://127.0.0.1:9999");
+  assert.equal(auditSanitizedMarkdown(rawMd).passed, false);
+  assert.equal(auditSanitizedMarkdown("![p](https://evil.example/a.png)").passed, false);
+  assert.equal(auditSanitizedMarkdown("[click](javascript:alert(1))").passed, false);
+  assert.equal(auditSanitizedMarkdown("[click](data:text/html,<script>alert(1)</script>)").passed, false);
+  assert.equal(auditSanitizedMarkdown(referenceSafeSanitizeMarkdown(rawMd)).passed, true);
 });

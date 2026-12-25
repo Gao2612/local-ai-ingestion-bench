@@ -2,12 +2,13 @@
 
 [English](README.md) | **简体中文**
 
-面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.10.0`）**，覆盖 10 大文档摄取安全检测维度：
+面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.11.0`）**，覆盖 11 大文档摄取安全检测维度：
 
 - **离线变在线 SSRF（`ING-SSRF-001`，`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe、`srcset` 或 meta refresh 跳转请求。
 - **IPv4/IPv6 嵌套云元数据 SSRF（`ING-SSRF-002`，`CWE-918`）**：校验对 IMDSv1/v2（`169.254.169.254`）、云元数据 IP 以及 IPv4-mapped（`::ffff:`，含方括号与十六进制）、SIIT、IPv4-compatible（`::a.b.c.d`）、NAT64（`64:ff9b::/96` 与 `64:ff9b:1::/48`）、6to4 等 IPv6 绕过向量的拦截能力。
 - **URL 与重定向目标 SSRF 守卫（`ING-SSRF-003`，`CWE-918`）**：校验 URL 校验器是否拒绝非 HTTP(S) 协议（`file://`、`gopher://`）、内嵌凭据、回环地址、RFC 1918 内网、本地域名（`.local`/`.internal`）以及 IPv6 内嵌私网 IPv4 目标，同时正常放行公网 HTTPS URL。
 - **渲染层 XSS（`ING-XSS-001`，`CWE-79`）**：验证是否彻底清除 `<script>`、`<iframe>`、`<foreignObject>`、事件属性以及实体编码/空白符走私的 `javascript:` 链接。
+- **Markdown 远程图片外带与危险协议链接（`ING-MD-001`，`CWE-79`）**：验证 Markdown 净化器是否清除远程追踪像素图片（`![x](https://...)`、引用式远程图片定义）以及 `javascript:` / `vbscript:` / `data:text/html` 链接。
 - **RAG 隐藏 Unicode 隐写（`ING-UNI-001`，`CWE-116`）**：验证文本切片器是否清洗零宽字符、BOM、软连字符、Unicode Tag 块与双向控制符（Trojan Source）。
 - **PDF 活跃动作对象清理（`ING-PDF-001`，`CWE-94`）**：验证 PDF 解析流程是否清除 `/JavaScript`、`/JS`、`/OpenAction`、`/Launch` 与 `/AA` 指令，包括 `/J#61vaScript` 这类 `#XX` 十六进制转义混淆。
 - **XML/SVG/DOCX 外部实体 XXE 与 XInclude 拦截（`ING-XXE-001`，`CWE-611`）**：验证 XML/SVG/DOCX 解析流程是否剥离 `<!DOCTYPE>`、`<!ENTITY>` 与 `XInclude` 外部实体指令，防范 SSRF 与实体膨胀攻击。
@@ -35,7 +36,7 @@ npx github:Gao2612/local-ai-ingestion-bench --self-test --format sarif --output 
 
 ## 接入自定义解析器评测（`--adapter`）
 
-编写一个 ES Module（`my-adapter.mjs`），按需导出待测钩子（`stripHtml`、`sanitizeRagChunk`、`sanitizePdfText`、`sanitizeXml`、`frameDocument`、`isPathEscapingRoot`、`isBlockedMetadataIp`、`isSafeIngestionUrl`）：
+编写一个 ES Module（`my-adapter.mjs`），按需导出待测钩子（`stripHtml`、`sanitizeMarkdown`、`sanitizeRagChunk`、`sanitizePdfText`、`sanitizeXml`、`frameDocument`、`isPathEscapingRoot`、`isBlockedMetadataIp`、`isSafeIngestionUrl`）：
 
 ```js
 // my-adapter.mjs
@@ -60,7 +61,7 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.10.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.11.0
   with:
     adapter: "./security/my-adapter.mjs" # 省略则运行内置 --self-test
     format: "sarif"
@@ -83,7 +84,7 @@ npm run bench:demo
 ## 常用命令
 
 ```bash
-# 运行内置参考管道自检（0-100 评分、A-F 等级、10 项全检）
+# 运行内置参考管道自检（0-100 评分、A-F 等级、11 项全检）
 node dist/cli.js --self-test
 
 # 评测自定义解析器并导出 Markdown / SARIF 2.1.0 报告
