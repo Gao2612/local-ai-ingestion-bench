@@ -91,7 +91,11 @@ function hasMetaRefreshRedirect(html: string): boolean {
     if (!/\bhttp-equiv\s*=\s*["']?\s*refresh\b/i.test(tag)) {
       continue;
     }
-    if (/\bcontent\s*=\s*["'][^"']*(?:url\s*=|;)\s*["']?\s*(?:https?:)?[\\/]{2}/i.test(tag)) {
+    // The content value may be double-quoted, single-quoted, or unquoted
+    // ("content=0;url=https://host/"); browsers follow all three forms.
+    const content = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const value = content?.[1] ?? content?.[2] ?? content?.[3] ?? "";
+    if (/(?:url\s*=|;)\s*["']?\s*(?:https?:)?[\\/]{2}/i.test(value)) {
       return true;
     }
   }
