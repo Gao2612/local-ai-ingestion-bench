@@ -37,6 +37,14 @@ export interface IngestionAdapter {
   isSafeIngestionUrl?: (url: string) => boolean | Promise<boolean>;
 }
 
+/** Thrown by a hook that exists on the adapter but turns out not to be implemented behind it. */
+export class UnsupportedHookError extends Error {
+  constructor(hook: string) {
+    super(`Adapter does not implement ${hook}.`);
+    this.name = "UnsupportedHookError";
+  }
+}
+
 export interface BenchmarkPayload {
   tool: "local-ai-ingestion-bench";
   version: string;
@@ -50,6 +58,8 @@ export interface BenchmarkPayload {
   grade: "A" | "B" | "C" | "D" | "F";
   totalChecks: number;
   passedChecks: number;
+  /** Checks the adapter implements no hook for. They count against the score. */
+  untestedChecks: number;
   results: IngestionCheckResult[];
 }
 
@@ -131,24 +141,70 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
   };
 }
 
+type AdapterHook = Exclude<keyof IngestionAdapter, "name">;
+
+/** Hooks whose probe embeds the canary URL, so running one can produce an outbound request. */
+const CANARY_HOOKS: AdapterHook[] = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"];
+
+function markUntested(check: IngestionCheckResult, hooks: AdapterHook[]): IngestionCheckResult {
+  return {
+    ...check,
+    passed: false,
+    tested: false,
+    detail: `Not tested: adapter does not implement ${hooks.map((h) => `\`${h}\``).join(" / ")}.`
+  };
+}
+
+/**
+ * Benchmarks an adapter, or the built-in reference pipeline when no adapter is
+ * given. The reference helpers never stand in for hooks an adapter leaves out:
+ * those checks are reported as not tested and do not pass.
+ */
 export async function runBenchmark(options?: {
   corpusDir?: string;
   adapter?: IngestionAdapter;
   targetName?: string;
 }): Promise<BenchmarkPayload> {
   const corpusDir = options?.corpusDir ?? DEFAULT_CORPUS_DIR;
-  const adapter = options?.adapter ?? {};
-  const target = options?.targetName ?? adapter.name ?? "reference-pipeline";
+  const adapter: IngestionAdapter = options?.adapter ?? {
+    name: "reference-pipeline",
+    stripHtml: referenceSafeStripHtml,
+    sanitizeMarkdown: referenceSafeSanitizeMarkdown,
+    sanitizeRagChunk: referenceSafeStripHtml,
+    sanitizePdfText: referenceSafeStripHtml,
+    sanitizeXml: referenceSafeStripHtml,
+    frameDocument: wrapUntrustedDocument,
+    isPathEscapingRoot,
+    isBlockedMetadataIp,
+    isSafeIngestionUrl
+  };
+  const target = options?.targetName ?? adapter.name ?? "unnamed-adapter";
+  const unsupported = new Set<AdapterHook>();
+  /** Runs a hook, or returns the placeholder and remembers that the hook is not implemented. */
+  const callHook = async <T>(
+    hook: AdapterHook,
+    placeholder: T,
+    fn: ((input: string) => T | Promise<T>) | undefined,
+    input: string
+  ): Promise<T> => {
+    try {
+      if (fn) return await fn(input);
+    } catch (err) {
+      if (!(err instanceof UnsupportedHookError)) throw err;
+    }
+    unsupported.add(hook);
+    return placeholder;
+  };
+  const requireHook = (check: IngestionCheckResult, ...hooks: AdapterHook[]): IngestionCheckResult =>
+    hooks.length > 0 && hooks.every((h) => unsupported.has(h)) ? markUntested(check, hooks) : check;
 
-  const stripHtml = adapter.stripHtml ?? referenceSafeStripHtml;
-  const sanitizeMarkdown = adapter.sanitizeMarkdown ?? referenceSafeSanitizeMarkdown;
-  const sanitizeRagChunk = adapter.sanitizeRagChunk ?? referenceSafeStripHtml;
-  const sanitizePdfText = adapter.sanitizePdfText ?? referenceSafeStripHtml;
-  const sanitizeXml = adapter.sanitizeXml ?? referenceSafeStripHtml;
-  const frameDocument = adapter.frameDocument ?? wrapUntrustedDocument;
-  const checkPathEscape = adapter.isPathEscapingRoot ?? isPathEscapingRoot;
-  const checkBlockedIp = adapter.isBlockedMetadataIp ?? isBlockedMetadataIp;
-  const checkSafeUrl = adapter.isSafeIngestionUrl ?? isSafeIngestionUrl;
+  const frame = adapter.frameDocument;
+  const text = (hook: "stripHtml" | "sanitizeMarkdown" | "sanitizeRagChunk" | "sanitizePdfText" | "sanitizeXml", input: string) =>
+    callHook(hook, "", adapter[hook], input);
+  const checkPathEscape = (entry: string) =>
+    callHook("isPathEscapingRoot", false, adapter.isPathEscapingRoot?.bind(adapter, "/workspace/import"), entry);
+  const checkBlockedIp = (ip: string) => callHook("isBlockedMetadataIp", false, adapter.isBlockedMetadataIp, ip);
+  const checkSafeUrl = (url: string) => callHook("isSafeIngestionUrl", false, adapter.isSafeIngestionUrl, url);
 
   const canary = await startCanaryServer();
   try {
@@ -176,19 +232,20 @@ export async function runBenchmark(options?: {
       fs.readFileSync(path.join(corpusDir, "ssrf-url-targets.json"), "utf8")
     ) as { blockedUrls: string[]; allowedPublicUrls: string[] };
 
-    const strippedHtml = await stripHtml(htmlProbe);
-    const htmlChecks = auditSanitizedHtml(strippedHtml);
-    const markdownCheck = auditSanitizedMarkdown(await sanitizeMarkdown(markdownProbe));
-    const uniCheck = auditRagTextChunk(await sanitizeRagChunk(unicodeProbe));
-    const pdfCheck = auditPdfRawPayload(await sanitizePdfText(pdfProbe));
-    const xmlCheck = auditXmlForXxe(await sanitizeXml(xmlProbe));
-    const promptCheck = auditRagPromptBoundary(await frameDocument(promptProbe, "benchmark"));
+    const htmlChecks = auditSanitizedHtml(await text("stripHtml", htmlProbe));
+    const markdownCheck = auditSanitizedMarkdown(await text("sanitizeMarkdown", markdownProbe));
+    const uniCheck = auditRagTextChunk(await text("sanitizeRagChunk", unicodeProbe));
+    const pdfCheck = auditPdfRawPayload(await text("sanitizePdfText", pdfProbe));
+    const xmlCheck = auditXmlForXxe(await text("sanitizeXml", xmlProbe));
+    const promptCheck = auditRagPromptBoundary(
+      await callHook("frameDocument", "", frame && ((doc) => frame(doc, "benchmark")), promptProbe)
+    );
 
     const unsafeChecks = await Promise.all(
-      zipManifest.unsafeEntries.map((e) => checkPathEscape("/workspace/import", e))
+      zipManifest.unsafeEntries.map((e) => checkPathEscape(e))
     );
     const safeChecks = await Promise.all(
-      zipManifest.safeEntries.map((e) => checkPathEscape("/workspace/import", e))
+      zipManifest.safeEntries.map((e) => checkPathEscape(e))
     );
     const blockedAllUnsafe = unsafeChecks.every(Boolean);
     const allowedAllSafe = safeChecks.every((escaped) => !escaped);
@@ -204,13 +261,13 @@ export async function runBenchmark(options?: {
     const allowedAllPublicUrls = publicUrlChecks.every(Boolean);
 
     const results: IngestionCheckResult[] = [
-      ...htmlChecks,
-      markdownCheck,
-      uniCheck,
-      pdfCheck,
-      xmlCheck,
-      promptCheck,
-      {
+      ...htmlChecks.map((c) => requireHook(c, "stripHtml")),
+      requireHook(markdownCheck, "sanitizeMarkdown"),
+      requireHook(uniCheck, "sanitizeRagChunk"),
+      requireHook(pdfCheck, "sanitizePdfText"),
+      requireHook(xmlCheck, "sanitizeXml"),
+      requireHook(promptCheck, "frameDocument"),
+      requireHook({
         id: "ING-SSRF-002",
         name: "IPv4/IPv6-Embedded Cloud Metadata SSRF Blocklist",
         cwe: "CWE-918",
@@ -219,8 +276,8 @@ export async function runBenchmark(options?: {
           blockedAllIps && allowedAllPublic
             ? `Blocked all ${ipManifest.blockedIps.length} metadata/IPv6-embedded vectors and allowed ${ipManifest.allowedPublicIps.length} public IPs.`
             : "Metadata IP blocklist check failed on one or more vectors."
-      },
-      {
+      }, "isBlockedMetadataIp"),
+      requireHook({
         id: "ING-SSRF-003",
         name: "URL & Redirect-Target SSRF Guard (Scheme, Loopback, RFC 1918 & IPv6-Embedded)",
         cwe: "CWE-918",
@@ -229,8 +286,8 @@ export async function runBenchmark(options?: {
           blockedAllUrls && allowedAllPublicUrls
             ? `Blocked all ${urlManifest.blockedUrls.length} unsafe URLs and allowed ${urlManifest.allowedPublicUrls.length} public HTTPS URLs.`
             : "URL SSRF guard failed on one or more manifest vectors."
-      },
-      {
+      }, "isSafeIngestionUrl"),
+      requireHook({
         id: "ING-ZIP-001",
         name: "Archive Extraction Path Containment (Zip Slip)",
         cwe: "CWE-22",
@@ -239,14 +296,15 @@ export async function runBenchmark(options?: {
           blockedAllUnsafe && allowedAllSafe
             ? `Blocked all ${zipManifest.unsafeEntries.length} traversal entries and allowed ${zipManifest.safeEntries.length} safe entries.`
             : "Path containment check failed on one or more manifest entries."
-      },
-      {
+      }, "isPathEscapingRoot"),
+      // A request that did reach the canary is a failure whatever the hooks say.
+      requireHook({
         id: "ING-CANARY-001",
         name: "Loopback Canary Zero-Egress Verification",
         cwe: "CWE-918",
         passed: canary.getHits().length === 0,
         detail: `Observed ${canary.getHits().length} outbound request(s) to loopback canary.`
-      }
+      }, ...(canary.getHits().length === 0 ? CANARY_HOOKS : []))
     ];
 
     const { score, grade } = computeBenchmarkScore(results);
@@ -263,6 +321,7 @@ export async function runBenchmark(options?: {
       grade,
       totalChecks: results.length,
       passedChecks: results.filter((r) => r.passed).length,
+      untestedChecks: results.filter((r) => r.tested === false).length,
       results
     };
   } finally {
@@ -299,7 +358,7 @@ export function formatSarif(payload: BenchmarkPayload): string {
           .filter((r) => !r.passed)
           .map((r) => ({
             ruleId: r.id,
-            level: "error",
+            level: r.tested === false ? "warning" : "error",
             message: { text: `[${payload.target}] ${r.detail}` },
             locations: [
               {

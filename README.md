@@ -47,6 +47,8 @@ export default {
 };
 ```
 
+Checks for hooks your adapter leaves out are reported as `NOT TESTED`. They never pass, count against the score, and make the run exit non-zero, so the example above scores 36/100 at most even when both hooks are perfect. The built-in reference helpers are only used by `--self-test`.
+
 Run the benchmark against your ESM adapter or cross-language CLI command (Python/Go/Rust via JSON stdin → stdout):
 
 ```bash
@@ -56,6 +58,8 @@ node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 # Cross-language CLI adapter (Python/Go/Rust reading {hook, input} JSON on stdin)
 node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif --output bench.sarif
 ```
+
+[`examples/python_adapter.py`](examples/python_adapter.py) is a complete, runnable adapter that documents the JSON for every hook. Answer `{"unsupported": true}` for hooks you do not implement (reported as `NOT TESTED`), and use JSON booleans for the three guard hooks.
 
 ## GitHub Action Usage
 
@@ -67,6 +71,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
     format: "sarif"
     output: "ingestion-bench.sarif"
 ```
+
+For a parser in another language, set `adapter-cmd: "python3 ./security/my_adapter.py"` instead of `adapter`.
 
 ---
 

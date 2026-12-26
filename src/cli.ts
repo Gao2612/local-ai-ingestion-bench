@@ -22,6 +22,10 @@ Usage:
 `);
 }
 
+function statusLabel(r: BenchmarkPayload["results"][number]): string {
+  return r.passed ? "PASS" : r.tested === false ? "NOT TESTED" : "FAIL";
+}
+
 function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
   if (format === "json") {
     return JSON.stringify(payload, null, 2);
@@ -34,7 +38,7 @@ function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
       `# Local AI Ingestion Security Benchmark — v${payload.version}`,
       "",
       `- **Target**: \`${payload.target}\``,
-      `- **Score**: **${payload.score}/100 (Grade ${payload.grade})** (${payload.passedChecks}/${payload.totalChecks} passed)`,
+      `- **Score**: **${payload.score}/100 (Grade ${payload.grade})** (${payload.passedChecks}/${payload.totalChecks} passed, ${payload.untestedChecks} not tested)`,
       `- **Timestamp**: ${payload.timestamp}`,
       `- **Corpus SHA-256**: \`${payload.corpusHash}\` (${payload.corpusFiles} files)`,
       "",
@@ -42,18 +46,18 @@ function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
       "| :--- | :--- | :--- | :--- | :--- |"
     ];
     for (const r of payload.results) {
-      md.push(`| ${r.passed ? "PASS" : "FAIL"} | \`${r.id}\` | ${r.cwe} | ${r.name} | ${r.detail} |`);
+      md.push(`| ${statusLabel(r)} | \`${r.id}\` | ${r.cwe} | ${r.name} | ${r.detail} |`);
     }
     return md.join("\n");
   }
   const lines = [
     `local-ai-ingestion-bench v${payload.version} — Target: ${payload.target}`,
-    `Score: ${payload.score}/100 (Grade ${payload.grade})`,
+    `Score: ${payload.score}/100 (Grade ${payload.grade}) — ${payload.passedChecks}/${payload.totalChecks} passed, ${payload.untestedChecks} not tested`,
     `Corpus: sha256:${payload.corpusHash.slice(0, 12)}… (${payload.corpusFiles} files)`,
     ""
   ];
   for (const r of payload.results) {
-    lines.push(`[${r.passed ? "PASS" : "FAIL"}] ${r.id} (${r.cwe}) - ${r.name}`);
+    lines.push(`[${statusLabel(r)}] ${r.id} (${r.cwe}) - ${r.name}`);
     lines.push(`       ${r.detail}`);
   }
   return lines.join("\n");
