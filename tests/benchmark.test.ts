@@ -263,7 +263,7 @@ process.stdin.on("data", (c) => (data += c));
 process.stdin.on("end", () => {
   const req = JSON.parse(data);
   if (req.hook === "stripHtml") {
-    process.stdout.write(JSON.stringify({ output: "clean text" }));
+    process.stdout.write(JSON.stringify({ output: req.input.replace(/<[^>]*>/g, " ") }));
   } else {
     process.stdout.write(JSON.stringify({ unsupported: true }));
   }

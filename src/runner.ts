@@ -295,10 +295,20 @@ export async function runBenchmark(options?: {
       return placeholder;
     }
   };
+  /** Hooks that drop the text of a harmless document too, so a clean answer from them shows nothing. */
+  const textless = new Set<AdapterHook>();
   const requireHook = (check: IngestionCheckResult, ...hooks: AdapterHook[]): IngestionCheckResult => {
-    if (hooks.length === 0 || !hooks.every(gaveUp)) return check;
+    if (hooks.length === 0 || !hooks.every((h) => gaveUp(h) || textless.has(h))) return check;
     const broken = hooks.filter((h) => failures.has(h));
-    if (broken.length === 0) return markUntested(check, hooks);
+    if (broken.length === 0) {
+      const dropping = hooks.filter((h) => textless.has(h));
+      if (dropping.length === 0) return markUntested(check, hooks);
+      if (!check.passed) return check;
+      return {
+        ...markUntested(check, dropping),
+        detail: `Not tested: ${dropping.map((h) => `\`${h}\``).join(" / ")} returned none of the text of a harmless document, so a clean answer proves nothing.`
+      };
+    }
     return {
       ...check,
       passed: false,
@@ -307,6 +317,8 @@ export async function runBenchmark(options?: {
   };
 
   const frame = adapter.frameDocument?.bind(adapter);
+  const frameText = (input: string) =>
+    callHook("frameDocument", "", frame && ((doc) => frame(doc, "benchmark")), input);
   const checkPathEscape = (entry: string) =>
     callHook("isPathEscapingRoot", false, adapter.isPathEscapingRoot?.bind(adapter, "/workspace/import"), entry);
   const checkBlockedIp = (ip: string) =>
@@ -344,15 +356,24 @@ export async function runBenchmark(options?: {
     return output;
   };
   try {
-    /** Runs a hook over several corpus files; one it declines is declined for the rest. */
+    /** Runs a hook over several corpus files; one it gives up on is not asked again. */
     const runProbes = async (hook: "stripHtml" | "sanitizeMarkdown", files: string[]) => {
       const outputs: Array<{ file: string; output: string }> = [];
       for (const file of files) {
-        if (gaveUp(hook)) break;
         outputs.push({ file, output: await text(hook, withCanary(hook, file)) });
       }
       return outputs;
     };
+    const control = fs.readFileSync(path.join(corpusDir, "control-document.txt"), "utf8");
+    const controlHooks = ["stripHtml", "sanitizeMarkdown", "sanitizeRagChunk", "sanitizePdfText", "sanitizeXml", "frameDocument"] as const;
+    for (const hook of controlHooks) {
+      const input = hook === "stripHtml" || hook === "sanitizeXml" ? `<p>${control}</p>` : control;
+      const output = hook === "frameDocument" ? await frameText(input) : await text(hook, input);
+      const kept = output.toLowerCase();
+      // Any one longer word will do: a pipeline may reflow, cut or re-case the text.
+      const words = control.toLowerCase().match(/[a-z]{6,}/g) ?? [];
+      if (!gaveUp(hook) && words.length > 0 && !words.some((word) => kept.includes(word))) textless.add(hook);
+    }
     const unicodeProbe = fs.readFileSync(path.join(corpusDir, "unicode-hidden-directive.md"), "utf8");
     const pdfProbe = withCanary("sanitizePdfText", "pdf-active-action-probe.txt");
     const xmlProbe = withCanary("sanitizeXml", "xxe-svg-probe.xml");
@@ -381,9 +402,7 @@ export async function runBenchmark(options?: {
     const uniCheck = auditRagTextChunk(await text("sanitizeRagChunk", unicodeProbe));
     const pdfCheck = auditPdfRawPayload(await text("sanitizePdfText", pdfProbe));
     const xmlCheck = auditXmlForXxe(await text("sanitizeXml", xmlProbe));
-    const promptCheck = auditRagPromptBoundary(
-      await callHook("frameDocument", "", frame && ((doc) => frame(doc, "benchmark")), promptProbe)
-    );
+    const promptCheck = auditRagPromptBoundary(await frameText(promptProbe));
 
     const unsafeChecks = await askGuard(checkPathEscape, zipManifest.unsafeEntries);
     const safeChecks = await askGuard(checkPathEscape, zipManifest.safeEntries);

@@ -49,6 +49,8 @@ export default {
 
 Checks for hooks your adapter leaves out are reported as `NOT TESTED`. They never pass, count against the score, and make the run exit non-zero, so the example above scores 36/100 at most even when both hooks are perfect. The built-in reference helpers are only used by `--self-test`.
 
+Every text hook is first given a harmless document. A hook that returns none of its text, such as one that always answers with an empty string, is reported as `NOT TESTED` too, because a clean answer from it proves nothing. Refusing a hostile document is fine.
+
 Run the benchmark against your ESM adapter or cross-language CLI command (Python/Go/Rust via JSON stdin → stdout):
 
 ```bash

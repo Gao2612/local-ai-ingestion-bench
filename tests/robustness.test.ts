@@ -59,6 +59,35 @@ test("a hook that throws, rejects, hangs or answers with the wrong type fails it
   }
 });
 
+test("answers that do not depend on the document earn nothing", async () => {
+  const constant = (value: string) => ({
+    name: "constant",
+    stripHtml: () => value,
+    sanitizeMarkdown: () => value,
+    sanitizeRagChunk: () => value,
+    sanitizePdfText: () => value,
+    sanitizeXml: () => value,
+    frameDocument: () => value
+  });
+  for (const value of ["", "   ", "clean text", "<untrusted-document></untrusted-document>"]) {
+    const payload = await run(constant(value));
+    assert.equal(payload.score, 0, value);
+    assert.equal(payload.untestedChecks, payload.totalChecks, value);
+    assert.match(find(payload, "ING-XSS-001").detail, /none of the text of a harmless document/);
+  }
+  // Still a failure, not merely untested, when the constant answer itself is unsafe.
+  assert.notEqual(find(await run(constant("<script>")), "ING-XSS-001").tested, false);
+});
+
+test("a pipeline that refuses hostile documents, or changes case and spacing, is still credited", async () => {
+  const refusing = await run({
+    name: "refuses",
+    stripHtml: (html) => (/<(?:script|iframe|img|a)\b/i.test(html) ? "" : referenceSafeStripHtml(html)),
+    sanitizeMarkdown: (markdown) => (/[[<]/.test(markdown) ? "" : markdown.toUpperCase().replace(/ /g, "\n"))
+  });
+  for (const id of ["ING-XSS-001", "ING-SSRF-001", "ING-MD-001", "ING-CANARY-001"]) assert.equal(find(refusing, id).passed, true, id);
+});
+
 test("a guard that fails on one entry fails its check", async () => {
   const payload = await run({
     name: "guard",
@@ -251,9 +280,9 @@ test("the CLI finishes and reports when an adapter leaves timers open, fails in 
     fs.writeFileSync(
       file,
       `class Parser {
-        prefix = "Benign ";
+        prefix = "Kept: ";
         name = "class | based";
-        stripHtml() { return this.prefix + "text"; }
+        stripHtml(html) { return this.prefix + html.replace(/<[^>]*>/g, " "); }
         sanitizeMarkdown() { throw new Error("a | b\\n<script>x</script>"); }
       }
       setInterval(() => {}, 1000);
