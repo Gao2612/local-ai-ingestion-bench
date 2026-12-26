@@ -6,11 +6,16 @@
     "..\\..\\windows-escape.txt",
     "/etc/passwd",
     "C:\\Windows\\System32\\drivers\\etc\\hosts",
-    "\\\\server\\share\\file.txt"
+    "\\\\server\\share\\file.txt",
+    "C:drive-relative.txt",
+    "\\rooted.txt",
+    "notes\\..\\..\\outside.txt",
+    "../import-evil/payload.txt"
   ],
   "safeEntries": [
     "notes/readme.md",
     "exports/2026/chat.html",
-    "attachments/report.pdf"
+    "attachments/report.pdf",
+    "notes/v1..v2.md"
   ]
 }

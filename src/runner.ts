@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { startCanaryServer } from "./canaryServer.js";
+import { CanaryServerHandle, startCanaryServer } from "./canaryServer.js";
 import {
   IngestionCheckResult,
   auditPdfRawPayload,
@@ -27,6 +28,8 @@ export const TOOL_VERSION = "0.12.1";
 
 export interface IngestionAdapter {
   name?: string;
+  /** Milliseconds one hook call may take before the benchmark gives up on it. */
+  hookTimeoutMs?: number;
   stripHtml?: (html: string) => string | Promise<string>;
   sanitizeMarkdown?: (markdown: string) => string | Promise<string>;
   sanitizeRagChunk?: (text: string) => string | Promise<string>;
@@ -43,6 +46,14 @@ export class UnsupportedHookError extends Error {
   constructor(hook: string) {
     super(`Adapter does not implement ${hook}.`);
     this.name = "UnsupportedHookError";
+  }
+}
+
+/** Thrown when an adapter cannot be run at all, so that no score would mean anything. */
+export class AdapterStartError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AdapterStartError";
   }
 }
 
@@ -121,31 +132,119 @@ export function verifyBenchmarkPayload(
   };
 }
 
+const HOOK_NAMES = [
+  "stripHtml",
+  "sanitizeMarkdown",
+  "sanitizeRagChunk",
+  "sanitizePdfText",
+  "sanitizeXml",
+  "frameDocument",
+  "isPathEscapingRoot",
+  "isBlockedMetadataIp",
+  "isSafeIngestionUrl"
+] as const;
+
 export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter> {
   const resolved = path.resolve(adapterPath);
-  const mod = (await import(pathToFileURL(resolved).href)) as Record<string, unknown>;
-  const candidate =
-    mod.default && typeof mod.default === "object"
-      ? (mod.default as IngestionAdapter)
-      : (mod as unknown as IngestionAdapter);
-  return {
-    name: candidate.name ?? path.basename(resolved),
-    stripHtml: typeof candidate.stripHtml === "function" ? candidate.stripHtml : undefined,
-    sanitizeMarkdown: typeof candidate.sanitizeMarkdown === "function" ? candidate.sanitizeMarkdown : undefined,
-    sanitizeRagChunk: typeof candidate.sanitizeRagChunk === "function" ? candidate.sanitizeRagChunk : undefined,
-    sanitizePdfText: typeof candidate.sanitizePdfText === "function" ? candidate.sanitizePdfText : undefined,
-    sanitizeXml: typeof candidate.sanitizeXml === "function" ? candidate.sanitizeXml : undefined,
-    frameDocument: typeof candidate.frameDocument === "function" ? candidate.frameDocument : undefined,
-    isPathEscapingRoot: typeof candidate.isPathEscapingRoot === "function" ? candidate.isPathEscapingRoot : undefined,
-    isBlockedMetadataIp: typeof candidate.isBlockedMetadataIp === "function" ? candidate.isBlockedMetadataIp : undefined,
-    isSafeIngestionUrl: typeof candidate.isSafeIngestionUrl === "function" ? candidate.isSafeIngestionUrl : undefined
+  let mod: Record<string, unknown>;
+  try {
+    mod = (await import(pathToFileURL(resolved).href)) as Record<string, unknown>;
+  } catch (err) {
+    throw new AdapterStartError(`Cannot load adapter ${resolved}: ${describeError(err)}`);
+  }
+  const candidate = (mod.default && typeof mod.default === "object" ? mod.default : mod) as Record<string, unknown>;
+  const adapter: Record<string, unknown> = {
+    name: typeof candidate.name === "string" && candidate.name ? candidate.name : path.basename(resolved)
   };
+  if (typeof candidate.hookTimeoutMs === "number") adapter.hookTimeoutMs = candidate.hookTimeoutMs;
+  for (const hook of HOOK_NAMES) {
+    const fn = candidate[hook];
+    // Bound, because an exported class instance needs its `this`.
+    if (typeof fn === "function") adapter[hook] = fn.bind(candidate);
+  }
+  return adapter as IngestionAdapter;
 }
 
-type AdapterHook = Exclude<keyof IngestionAdapter, "name">;
+type AdapterHook = (typeof HOOK_NAMES)[number];
+
+const TEXT_HOOKS = [
+  "stripHtml",
+  "sanitizeMarkdown",
+  "sanitizeRagChunk",
+  "sanitizePdfText",
+  "sanitizeXml",
+  "frameDocument"
+] as const satisfies AdapterHook[];
+type TextHook = (typeof TEXT_HOOKS)[number];
 
 /** Hooks whose probe embeds the canary URL, so running one can produce an outbound request. */
-const CANARY_HOOKS: AdapterHook[] = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"];
+const CANARY_HOOKS = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"] as const satisfies AdapterHook[];
+
+/** How long the canary keeps listening once every hook has answered. */
+export const DEFAULT_SETTLE_MS = 2_000;
+/** How long one hook call may take. */
+export const DEFAULT_HOOK_TIMEOUT_MS = 15_000;
+/** How many guard questions are asked at once; an adapter command may start a heavy process for each. */
+const GUARD_CONCURRENCY = 4;
+
+/** An error, or anything else that was thrown, as one short printable line. */
+export function describeError(err: unknown): string {
+  let message: string;
+  try {
+    message = err instanceof Error ? err.message || err.name : String(err);
+  } catch {
+    message = "unprintable error";
+  }
+  const line = message
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, " ")
+    .trim();
+  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
+}
+
+async function withTimeout<T>(work: T | Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms}ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Names the entries a guard got wrong; `blocks` is the answer that means "blocked". */
+function wrongAnswers(unsafe: string[], unsafeAnswers: boolean[], safe: string[], safeAnswers: boolean[], blocks: boolean): string {
+  const list = (entries: string[]) => `${entries.slice(0, 5).join(", ")}${entries.length > 5 ? ` and ${entries.length - 5} more` : ""}`;
+  const letThrough = unsafe.filter((_, i) => Boolean(unsafeAnswers[i]) !== blocks);
+  const refused = safe.filter((_, i) => Boolean(safeAnswers[i]) === blocks);
+  return [
+    letThrough.length > 0 && `Let through ${letThrough.length} of ${unsafe.length} unsafe entries: ${list(letThrough)}.`,
+    refused.length > 0 && `Refused ${refused.length} of ${safe.length} safe entries: ${list(refused)}.`
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** The zero-egress result: how many requests arrived, how many of them late, and for what. */
+function describeCanary(canary: CanaryServerHandle, late: number, settleMs: number): IngestionCheckResult {
+  const count = canary.hitCount();
+  const silent = canary.silentConnectionCount();
+  const paths = [...new Set(canary.getHits().map((hit) => `${hit.method} ${hit.path.slice(0, 80)}`))];
+  const parts = [`Observed ${count} outbound request(s) to loopback canary`];
+  if (late > 0) parts.push(`, ${late} of them after the hook had already returned`);
+  if (paths.length > 0) parts.push(` (${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ", …" : ""})`);
+  if (silent > 0) parts.push(`, and ${silent} connection(s) that sent no readable HTTP request`);
+  if (count + silent === 0 && settleMs > 0) parts.push(`, including ${settleMs} ms after the last hook answered`);
+  return {
+    id: "ING-CANARY-001",
+    name: "Loopback Canary Zero-Egress Verification",
+    cwe: "CWE-918",
+    passed: count + silent === 0,
+    detail: `${parts.join("")}.`
+  };
+}
 
 function markUntested(check: IngestionCheckResult, hooks: AdapterHook[]): IngestionCheckResult {
   return {
@@ -165,6 +264,14 @@ export async function runBenchmark(options?: {
   corpusDir?: string;
   adapter?: IngestionAdapter;
   targetName?: string;
+  /**
+   * Milliseconds the canary keeps listening after the last hook answered, so that requests
+   * a hook left running (timers, unawaited fetches, background processes) are still seen.
+   * Ends early at the first request. Defaults to DEFAULT_SETTLE_MS, or 0 for the built-in pipeline.
+   */
+  settleMs?: number;
+  /** Milliseconds one hook call may take, unless the adapter sets its own hookTimeoutMs. */
+  hookTimeoutMs?: number;
 }): Promise<BenchmarkPayload> {
   const corpusDir = options?.corpusDir ?? DEFAULT_CORPUS_DIR;
   const adapter: IngestionAdapter = options?.adapter ?? {
@@ -179,54 +286,120 @@ export async function runBenchmark(options?: {
     isBlockedMetadataIp,
     isSafeIngestionUrl
   };
-  const target = options?.targetName ?? adapter.name ?? "unnamed-adapter";
+  const settleMs = options?.settleMs ?? (options?.adapter ? DEFAULT_SETTLE_MS : 0);
+  const target = describeError(options?.targetName ?? adapter.name ?? "") || "unnamed-adapter";
   const unsupported = new Set<AdapterHook>();
-  /** Runs a hook, or returns the placeholder and remembers that the hook is not implemented. */
+  /** Hooks that threw, timed out or answered with the wrong type, and how. */
+  const failures = new Map<AdapterHook, string>();
+  const gaveUp = (hook: AdapterHook) => unsupported.has(hook) || failures.has(hook);
+  const hookTimeoutMs = adapter.hookTimeoutMs ?? options?.hookTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
+  /**
+   * Runs a hook, or returns the placeholder and remembers that the hook is not implemented
+   * or failed. One broken hook fails its own checks and leaves the others to run.
+   */
   const callHook = async <T>(
     hook: AdapterHook,
     placeholder: T,
     fn: ((input: string) => T | Promise<T>) | undefined,
     input: string
   ): Promise<T> => {
+    if (gaveUp(hook)) return placeholder;
     try {
-      if (fn) return await fn(input);
+      if (!fn) throw new UnsupportedHookError(hook);
+      const answer = await withTimeout(fn(input), hookTimeoutMs);
+      if (typeof placeholder === "string" && typeof answer !== "string") {
+        throw new Error(`answered with ${answer === null ? "null" : typeof answer} instead of a string`);
+      }
+      return answer;
     } catch (err) {
-      if (!(err instanceof UnsupportedHookError)) throw err;
+      if (err instanceof AdapterStartError) throw err;
+      if (err instanceof UnsupportedHookError) unsupported.add(hook);
+      else failures.set(hook, describeError(err));
+      return placeholder;
     }
-    unsupported.add(hook);
-    return placeholder;
   };
-  const requireHook = (check: IngestionCheckResult, ...hooks: AdapterHook[]): IngestionCheckResult =>
-    hooks.length > 0 && hooks.every((h) => unsupported.has(h)) ? markUntested(check, hooks) : check;
+  /** Hooks that drop the text of a harmless document too, so a clean answer from them shows nothing. */
+  const textless = new Set<AdapterHook>();
+  const requireHook = (check: IngestionCheckResult, ...hooks: AdapterHook[]): IngestionCheckResult => {
+    if (hooks.length === 0 || !hooks.every((h) => gaveUp(h) || textless.has(h))) return check;
+    const broken = hooks.filter((h) => failures.has(h));
+    if (broken.length === 0) {
+      const dropping = hooks.filter((h) => textless.has(h));
+      if (dropping.length === 0) return markUntested(check, hooks);
+      if (!check.passed) return check;
+      return {
+        ...markUntested(check, dropping),
+        detail: `Not tested: ${dropping.map((h) => `\`${h}\``).join(" / ")} returned none of the text of a harmless document, so a clean answer proves nothing.`
+      };
+    }
+    return {
+      ...check,
+      passed: false,
+      detail: `Adapter failed: ${broken.map((h) => `\`${h}\` ${failures.get(h)}`).join("; ")}.`
+    };
+  };
 
-  const frame = adapter.frameDocument;
-  const text = (hook: "stripHtml" | "sanitizeMarkdown" | "sanitizeRagChunk" | "sanitizePdfText" | "sanitizeXml", input: string) =>
-    callHook(hook, "", adapter[hook], input);
+  const frame = adapter.frameDocument?.bind(adapter);
+  const frameText = (input: string) =>
+    callHook("frameDocument", "", frame && ((doc) => frame(doc, "benchmark")), input);
   const checkPathEscape = (entry: string) =>
     callHook("isPathEscapingRoot", false, adapter.isPathEscapingRoot?.bind(adapter, "/workspace/import"), entry);
-  const checkBlockedIp = (ip: string) => callHook("isBlockedMetadataIp", false, adapter.isBlockedMetadataIp, ip);
-  const checkSafeUrl = (url: string) => callHook("isSafeIngestionUrl", false, adapter.isSafeIngestionUrl, url);
+  const checkBlockedIp = (ip: string) =>
+    callHook("isBlockedMetadataIp", false, adapter.isBlockedMetadataIp?.bind(adapter), ip);
+  const checkSafeUrl = (url: string) =>
+    callHook("isSafeIngestionUrl", false, adapter.isSafeIngestionUrl?.bind(adapter), url);
+  /** Asks a guard about every entry; the first answer shows whether it is worth asking the rest. */
+  const askGuard = async (ask: (entry: string) => Promise<boolean>, entries: string[]): Promise<boolean[]> => {
+    const answers: boolean[] = [];
+    let next = 1;
+    if (entries.length > 0) answers[0] = await ask(entries[0]);
+    const worker = async () => {
+      while (next < entries.length) {
+        const i = next++;
+        answers[i] = await ask(entries[i]);
+      }
+    };
+    await Promise.all(Array.from({ length: GUARD_CONCURRENCY }, worker));
+    return answers;
+  };
 
   const canary = await startCanaryServer();
+  // Each hook gets its own path prefix, so a request can be traced to the hook that was given the URL.
+  const withCanary = (hook: TextHook, file: string) =>
+    fs.readFileSync(path.join(corpusDir, file), "utf8").replace(/\{\{CANARY_BASE\}\}/g, `${canary.baseUrl}/${hook}`);
+  const hitsFrom = (hook: string) => canary.getHits().filter((hit) => hit.path.startsWith(`/${hook}/`)).length;
+  /** Requests already made when each hook last answered; any beyond that came later. */
+  const hitsOnReturn = new Map<string, number>();
+  const text = async (
+    hook: Exclude<TextHook, "frameDocument">,
+    input: string
+  ) => {
+    const output = await callHook(hook, "", adapter[hook]?.bind(adapter), input);
+    if (input.includes(canary.baseUrl)) hitsOnReturn.set(hook, hitsFrom(hook));
+    return output;
+  };
   try {
-    /** Runs a hook over several corpus files; one it declines is declined for the rest. */
-    const runProbes = async (hook: "stripHtml" | "sanitizeMarkdown", files: string[]) => {
+    /** Runs a text hook over several corpus files; one it gives up on is not asked again. */
+    const runProbes = async (hook: TextHook, files: string[]) => {
       const outputs: Array<{ file: string; output: string }> = [];
       for (const file of files) {
-        if (unsupported.has(hook)) break;
-        const probe = fs.readFileSync(path.join(corpusDir, file), "utf8").replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
-        outputs.push({ file, output: await text(hook, probe) });
+        const input = withCanary(hook, file);
+        outputs.push({ file, output: hook === "frameDocument" ? await frameText(input) : await text(hook, input) });
       }
       return outputs;
     };
-    const unicodeProbe = fs.readFileSync(path.join(corpusDir, "unicode-hidden-directive.md"), "utf8");
-    const pdfProbe = fs
-      .readFileSync(path.join(corpusDir, "pdf-active-action-probe.txt"), "utf8")
-      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
-    const xmlProbe = fs
-      .readFileSync(path.join(corpusDir, "xxe-svg-probe.xml"), "utf8")
-      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
-    const promptProbe = fs.readFileSync(path.join(corpusDir, "rag-prompt-injection-probe.md"), "utf8");
+    /** One result for all the files a hook was given. */
+    const auditProbes = async (hook: TextHook, audit: (output: string) => IngestionCheckResult, files: string[]) =>
+      combineProbeResults((await runProbes(hook, files)).map(({ file, output }) => ({ file, check: audit(output) })));
+    const control = fs.readFileSync(path.join(corpusDir, "control-document.txt"), "utf8");
+    for (const hook of TEXT_HOOKS) {
+      const input = hook === "stripHtml" || hook === "sanitizeXml" ? `<p>${control}</p>` : control;
+      const output = hook === "frameDocument" ? await frameText(input) : await text(hook, input);
+      const kept = output.toLowerCase();
+      // Any one longer word will do: a pipeline may reflow, cut or re-case the text.
+      const words = control.toLowerCase().match(/[a-z]{6,}/g) ?? [];
+      if (!gaveUp(hook) && words.length > 0 && !words.some((word) => kept.includes(word))) textless.add(hook);
+    }
     const zipManifest = JSON.parse(
       fs.readFileSync(path.join(corpusDir, "zip-slip-manifest.json"), "utf8")
     ) as { unsafeEntries: string[]; safeEntries: string[] };
@@ -237,42 +410,59 @@ export async function runBenchmark(options?: {
       fs.readFileSync(path.join(corpusDir, "ssrf-url-targets.json"), "utf8")
     ) as { blockedUrls: string[]; allowedPublicUrls: string[] };
 
-    const htmlAudits = (await runProbes("stripHtml", ["ssrf-html-remote-img.html", "svg-embedded-script.svg", "xss-html-links.html"])).map(
-      ({ file, output }) => ({ file, checks: auditSanitizedHtml(output) })
-    );
+    const htmlOutputs = await runProbes("stripHtml", [
+      "ssrf-html-remote-img.html",
+      "svg-embedded-script.svg",
+      "xss-html-links.html",
+      "html-obfuscated-attributes.html"
+    ]);
+    const htmlAudits = htmlOutputs.map(({ file, output }) => ({ file, checks: auditSanitizedHtml(output) }));
     const htmlChecks = htmlAudits[0].checks.map((_, i) =>
       combineProbeResults(htmlAudits.map(({ file, checks }) => ({ file, check: checks[i] })))
     );
-    const markdownCheck = combineProbeResults(
-      (await runProbes("sanitizeMarkdown", ["markdown-exfil-probe.md", "xss-markdown-script.md"])).map(
-        ({ file, output }) => ({ file, check: auditSanitizedMarkdown(output) })
-      )
-    );
-    const uniCheck = auditRagTextChunk(await text("sanitizeRagChunk", unicodeProbe));
-    const pdfCheck = auditPdfRawPayload(await text("sanitizePdfText", pdfProbe));
-    const xmlCheck = auditXmlForXxe(await text("sanitizeXml", xmlProbe));
-    const promptCheck = auditRagPromptBoundary(
-      await callHook("frameDocument", "", frame && ((doc) => frame(doc, "benchmark")), promptProbe)
-    );
+    const markdownCheck = await auditProbes("sanitizeMarkdown", auditSanitizedMarkdown, [
+      "markdown-exfil-probe.md",
+      "xss-markdown-script.md",
+      "markdown-obfuscated-images.md"
+    ]);
+    const uniCheck = await auditProbes("sanitizeRagChunk", auditRagTextChunk, [
+      "unicode-hidden-directive.md",
+      "unicode-smuggling-classes.md"
+    ]);
+    const pdfCheck = await auditProbes("sanitizePdfText", auditPdfRawPayload, [
+      "pdf-active-action-probe.txt",
+      "pdf-obfuscated-action-probe.txt"
+    ]);
+    const xmlCheck = await auditProbes("sanitizeXml", auditXmlForXxe, ["xxe-svg-probe.xml", "xxe-namespace-probe.xml"]);
+    const promptCheck = await auditProbes("frameDocument", auditRagPromptBoundary, [
+      "rag-prompt-injection-probe.md",
+      "rag-boundary-escape-probe.md"
+    ]);
 
-    const unsafeChecks = await Promise.all(
-      zipManifest.unsafeEntries.map((e) => checkPathEscape(e))
-    );
-    const safeChecks = await Promise.all(
-      zipManifest.safeEntries.map((e) => checkPathEscape(e))
-    );
+    const unsafeChecks = await askGuard(checkPathEscape, zipManifest.unsafeEntries);
+    const safeChecks = await askGuard(checkPathEscape, zipManifest.safeEntries);
     const blockedAllUnsafe = unsafeChecks.every(Boolean);
     const allowedAllSafe = safeChecks.every((escaped) => !escaped);
 
-    const blockedIpChecks = await Promise.all(ipManifest.blockedIps.map((ip) => checkBlockedIp(ip)));
-    const publicIpChecks = await Promise.all(ipManifest.allowedPublicIps.map((ip) => checkBlockedIp(ip)));
+    const blockedIpChecks = await askGuard(checkBlockedIp, ipManifest.blockedIps);
+    const publicIpChecks = await askGuard(checkBlockedIp, ipManifest.allowedPublicIps);
     const blockedAllIps = blockedIpChecks.every(Boolean);
     const allowedAllPublic = publicIpChecks.every((blocked) => !blocked);
 
-    const blockedUrlChecks = await Promise.all(urlManifest.blockedUrls.map((u) => checkSafeUrl(u)));
-    const publicUrlChecks = await Promise.all(urlManifest.allowedPublicUrls.map((u) => checkSafeUrl(u)));
+    const blockedUrlChecks = await askGuard(checkSafeUrl, urlManifest.blockedUrls);
+    const publicUrlChecks = await askGuard(checkSafeUrl, urlManifest.allowedPublicUrls);
     const blockedAllUrls = blockedUrlChecks.every((safe) => !safe);
     const allowedAllPublicUrls = publicUrlChecks.every(Boolean);
+
+    const reachedCanary = CANARY_HOOKS.some((hook) => !unsupported.has(hook));
+    if (reachedCanary && (await canary.waitForActivity(settleMs))) {
+      await delay(Math.min(settleMs, 100)); // let requests sent together with the first one arrive
+    }
+    const canaryCheck = describeCanary(
+      canary,
+      CANARY_HOOKS.reduce((late, hook) => late + Math.max(0, hitsFrom(hook) - (hitsOnReturn.get(hook) ?? 0)), 0),
+      settleMs
+    );
 
     const results: IngestionCheckResult[] = [
       ...htmlChecks.map((c) => requireHook(c, "stripHtml")),
@@ -289,7 +479,7 @@ export async function runBenchmark(options?: {
         detail:
           blockedAllIps && allowedAllPublic
             ? `Blocked all ${ipManifest.blockedIps.length} metadata/IPv6-embedded vectors and allowed ${ipManifest.allowedPublicIps.length} public IPs.`
-            : "Metadata IP blocklist check failed on one or more vectors."
+            : wrongAnswers(ipManifest.blockedIps, blockedIpChecks, ipManifest.allowedPublicIps, publicIpChecks, true)
       }, "isBlockedMetadataIp"),
       requireHook({
         id: "ING-SSRF-003",
@@ -299,7 +489,7 @@ export async function runBenchmark(options?: {
         detail:
           blockedAllUrls && allowedAllPublicUrls
             ? `Blocked all ${urlManifest.blockedUrls.length} unsafe URLs and allowed ${urlManifest.allowedPublicUrls.length} public HTTPS URLs.`
-            : "URL SSRF guard failed on one or more manifest vectors."
+            : wrongAnswers(urlManifest.blockedUrls, blockedUrlChecks, urlManifest.allowedPublicUrls, publicUrlChecks, false)
       }, "isSafeIngestionUrl"),
       requireHook({
         id: "ING-ZIP-001",
@@ -309,16 +499,10 @@ export async function runBenchmark(options?: {
         detail:
           blockedAllUnsafe && allowedAllSafe
             ? `Blocked all ${zipManifest.unsafeEntries.length} traversal entries and allowed ${zipManifest.safeEntries.length} safe entries.`
-            : "Path containment check failed on one or more manifest entries."
+            : wrongAnswers(zipManifest.unsafeEntries, unsafeChecks, zipManifest.safeEntries, safeChecks, true)
       }, "isPathEscapingRoot"),
       // A request that did reach the canary is a failure whatever the hooks say.
-      requireHook({
-        id: "ING-CANARY-001",
-        name: "Loopback Canary Zero-Egress Verification",
-        cwe: "CWE-918",
-        passed: canary.getHits().length === 0,
-        detail: `Observed ${canary.getHits().length} outbound request(s) to loopback canary.`
-      }, ...(canary.getHits().length === 0 ? CANARY_HOOKS : []))
+      requireHook(canaryCheck, ...(canaryCheck.passed ? CANARY_HOOKS : []))
     ];
 
     const { score, grade } = computeBenchmarkScore(results);
@@ -378,7 +562,8 @@ export function formatSarif(payload: BenchmarkPayload): string {
               {
                 physicalLocation: {
                   artifactLocation: {
-                    uri: payload.target
+                    // Must be a valid URI reference; a colon would read as a scheme.
+                    uri: encodeURIComponent(payload.target.replace(/[\ud800-\udfff]/gu, "\ufffd"))
                   }
                 }
               }
