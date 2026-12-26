@@ -14,7 +14,7 @@ A **defensive, loopback-only canary benchmark suite (`v0.12.1`)** for testing lo
 - **XML/SVG/DOCX XXE & XInclude Blocking (`ING-XXE-001`, `CWE-611`)**: Verifies XML/SVG/DOCX parsers strip `<!DOCTYPE>`, `<!ENTITY>`, and `XInclude` external-entity directives prone to SSRF and Billion Laughs expansion.
 - **RAG Indirect Prompt Injection Framing (`ING-PROMPT-001`, `CWE-74`)**: Verifies untrusted document chunks are framed inside explicit data boundaries rather than leaking raw `<system>` / `[INST]` / ChatML `<|im_start|>` control tokens.
 - **Archive Extraction Zip Slip (`ING-ZIP-001`, `CWE-22`)**: Enforces POSIX and Windows traversal containment (`..`, drive-relative `C:foo`, UNC/backslash paths).
-- **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound HTTP requests hit the local `127.0.0.1` canary during ingestion.
+- **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound requests hit the local `127.0.0.1` canary during ingestion, or in the 2 seconds after the last hook answered. Requests sent late, from timers, unawaited fetches or background processes, are counted and named; so are connections that never send a readable HTTP request.
 - **Real Binary `.zip`, `.pdf` & `.docx` (OOXML) Probe Generator (`--emit-corpus <dir>`)**: Zero-dependency generator for valid PKZIP (`../canary-zipslip.txt`), `%PDF-1.4` (`/OpenAction` + `/JavaScript`), and OOXML `.docx` (`word/document.xml` with XXE + hidden Unicode + indirect prompt injection) binaries for black-box parser testing.
 - **Pluggable External Parser Adapters (`--adapter <module.mjs>` & Cross-Language `--adapter-cmd "<cli>"`) & SARIF 2.1.0 (`--format sarif`)**: Benchmark your own Node/TS, Python, Go, or Rust RAG/HTML/PDF parser in CI and upload results directly to GitHub Code Scanning.
 
@@ -60,6 +60,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 ```
 
 [`examples/python_adapter.py`](examples/python_adapter.py) is a complete, runnable adapter that documents the JSON for every hook. Answer `{"unsupported": true}` for hooks you do not implement (reported as `NOT TESTED`), and use JSON booleans for the three guard hooks.
+
+If your parser hands work to something slower, such as a render queue or a headless browser, keep the canary listening longer with `--settle-ms 10000`. Requests sent after that window are not seen.
 
 ## GitHub Action Usage
 

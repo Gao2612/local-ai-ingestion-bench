@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { emitBinaryCorpus } from "./binaryCorpus.js";
 import { startCanaryServer } from "./canaryServer.js";
-import { BenchmarkPayload, TOOL_VERSION, formatSarif, loadAdapter, runBenchmark } from "./runner.js";
+import { BenchmarkPayload, DEFAULT_SETTLE_MS, TOOL_VERSION, formatSarif, loadAdapter, runBenchmark } from "./runner.js";
 import { createSubprocessAdapter } from "./subprocessAdapter.js";
 
 type OutputFormat = "console" | "json" | "markdown" | "sarif";
@@ -19,6 +19,10 @@ Usage:
   local-ai-ingestion-bench --emit-corpus <dir> [--canary-url <http://127.0.0.1:8787>]
   local-ai-ingestion-bench --canary        Start loopback-only canary server and print probe URLs
   local-ai-ingestion-bench --help          Show this help
+
+Adapter options:
+  --settle-ms <n>   Keep the canary listening <n> ms after the last hook answered,
+                    to catch requests sent late (default ${DEFAULT_SETTLE_MS})
 `);
 }
 
@@ -105,7 +109,13 @@ async function main(): Promise<void> {
       : adapterCmd
         ? createSubprocessAdapter(adapterCmd)
         : undefined;
-    const payload = await runBenchmark({ adapter });
+    const settleIdx = args.indexOf("--settle-ms");
+    const settleMs = settleIdx >= 0 ? Number(args[settleIdx + 1] || NaN) : undefined;
+    if (settleMs !== undefined && !(Number.isInteger(settleMs) && settleMs >= 0 && settleMs <= 600_000)) {
+      console.error("--settle-ms needs a whole number of milliseconds from 0 to 600000");
+      process.exit(2);
+    }
+    const payload = await runBenchmark({ adapter, settleMs });
     const rendered = renderReport(payload, format);
 
     if (outputPath) {

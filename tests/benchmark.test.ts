@@ -189,7 +189,10 @@ test("canary reset clears recorded hits", async () => {
 });
 
 import os from "node:os";
-import { formatSarif, loadAdapter, runBenchmark } from "../src/index.js";
+import { formatSarif, loadAdapter, runBenchmark as runWithSettle } from "../src/index.js";
+
+/** These tests are about answers, not about late requests, so they skip the wait for those. */
+const runBenchmark: typeof runWithSettle = (options) => runWithSettle({ settleMs: 0, ...options });
 
 test("runBenchmark passes reference pipeline and formats valid SARIF 2.1.0", async () => {
   const payload = await runBenchmark({ corpusDir: CORPUS_DIR });

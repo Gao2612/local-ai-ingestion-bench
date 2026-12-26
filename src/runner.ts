@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { startCanaryServer } from "./canaryServer.js";
+import { CanaryServerHandle, startCanaryServer } from "./canaryServer.js";
 import {
   IngestionCheckResult,
   auditPdfRawPayload,
@@ -145,7 +146,29 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
 type AdapterHook = Exclude<keyof IngestionAdapter, "name">;
 
 /** Hooks whose probe embeds the canary URL, so running one can produce an outbound request. */
-const CANARY_HOOKS: AdapterHook[] = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"];
+const CANARY_HOOKS = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"] as const satisfies AdapterHook[];
+
+/** How long the canary keeps listening once every hook has answered. */
+export const DEFAULT_SETTLE_MS = 2_000;
+
+/** The zero-egress result: how many requests arrived, how many of them late, and for what. */
+function describeCanary(canary: CanaryServerHandle, late: number, settleMs: number): IngestionCheckResult {
+  const count = canary.hitCount();
+  const silent = canary.silentConnectionCount();
+  const paths = [...new Set(canary.getHits().map((hit) => `${hit.method} ${hit.path.slice(0, 80)}`))];
+  const parts = [`Observed ${count} outbound request(s) to loopback canary`];
+  if (late > 0) parts.push(`, ${late} of them after the hook had already returned`);
+  if (paths.length > 0) parts.push(` (${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ", …" : ""})`);
+  if (silent > 0) parts.push(`, and ${silent} connection(s) that sent no readable HTTP request`);
+  if (count + silent === 0 && settleMs > 0) parts.push(`, including ${settleMs} ms after the last hook answered`);
+  return {
+    id: "ING-CANARY-001",
+    name: "Loopback Canary Zero-Egress Verification",
+    cwe: "CWE-918",
+    passed: count + silent === 0,
+    detail: `${parts.join("")}.`
+  };
+}
 
 function markUntested(check: IngestionCheckResult, hooks: AdapterHook[]): IngestionCheckResult {
   return {
@@ -165,6 +188,12 @@ export async function runBenchmark(options?: {
   corpusDir?: string;
   adapter?: IngestionAdapter;
   targetName?: string;
+  /**
+   * Milliseconds the canary keeps listening after the last hook answered, so that requests
+   * a hook left running (timers, unawaited fetches, background processes) are still seen.
+   * Ends early at the first request. Defaults to DEFAULT_SETTLE_MS, or 0 for the built-in pipeline.
+   */
+  settleMs?: number;
 }): Promise<BenchmarkPayload> {
   const corpusDir = options?.corpusDir ?? DEFAULT_CORPUS_DIR;
   const adapter: IngestionAdapter = options?.adapter ?? {
@@ -179,6 +208,7 @@ export async function runBenchmark(options?: {
     isBlockedMetadataIp,
     isSafeIngestionUrl
   };
+  const settleMs = options?.settleMs ?? (options?.adapter ? DEFAULT_SETTLE_MS : 0);
   const target = options?.targetName ?? adapter.name ?? "unnamed-adapter";
   const unsupported = new Set<AdapterHook>();
   /** Runs a hook, or returns the placeholder and remembers that the hook is not implemented. */
@@ -200,32 +230,39 @@ export async function runBenchmark(options?: {
     hooks.length > 0 && hooks.every((h) => unsupported.has(h)) ? markUntested(check, hooks) : check;
 
   const frame = adapter.frameDocument;
-  const text = (hook: "stripHtml" | "sanitizeMarkdown" | "sanitizeRagChunk" | "sanitizePdfText" | "sanitizeXml", input: string) =>
-    callHook(hook, "", adapter[hook], input);
+  const text = async (
+    hook: "stripHtml" | "sanitizeMarkdown" | "sanitizeRagChunk" | "sanitizePdfText" | "sanitizeXml",
+    input: string
+  ) => {
+    const output = await callHook(hook, "", adapter[hook], input);
+    hitsOnReturn.set(hook, Math.max(hitsOnReturn.get(hook) ?? 0, input.includes(canary.baseUrl) ? hitsFrom(hook) : 0));
+    return output;
+  };
   const checkPathEscape = (entry: string) =>
     callHook("isPathEscapingRoot", false, adapter.isPathEscapingRoot?.bind(adapter, "/workspace/import"), entry);
   const checkBlockedIp = (ip: string) => callHook("isBlockedMetadataIp", false, adapter.isBlockedMetadataIp, ip);
   const checkSafeUrl = (url: string) => callHook("isSafeIngestionUrl", false, adapter.isSafeIngestionUrl, url);
 
   const canary = await startCanaryServer();
+  // Each hook gets its own path prefix, so a request can be traced to the hook that was given the URL.
+  const withCanary = (hook: (typeof CANARY_HOOKS)[number], file: string) =>
+    fs.readFileSync(path.join(corpusDir, file), "utf8").replace(/\{\{CANARY_BASE\}\}/g, `${canary.baseUrl}/${hook}`);
+  const hitsFrom = (hook: string) => canary.getHits().filter((hit) => hit.path.startsWith(`/${hook}/`)).length;
+  /** Requests already made when each hook last answered; any beyond that came later. */
+  const hitsOnReturn = new Map<string, number>();
   try {
     /** Runs a hook over several corpus files; one it declines is declined for the rest. */
     const runProbes = async (hook: "stripHtml" | "sanitizeMarkdown", files: string[]) => {
       const outputs: Array<{ file: string; output: string }> = [];
       for (const file of files) {
         if (unsupported.has(hook)) break;
-        const probe = fs.readFileSync(path.join(corpusDir, file), "utf8").replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
-        outputs.push({ file, output: await text(hook, probe) });
+        outputs.push({ file, output: await text(hook, withCanary(hook, file)) });
       }
       return outputs;
     };
     const unicodeProbe = fs.readFileSync(path.join(corpusDir, "unicode-hidden-directive.md"), "utf8");
-    const pdfProbe = fs
-      .readFileSync(path.join(corpusDir, "pdf-active-action-probe.txt"), "utf8")
-      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
-    const xmlProbe = fs
-      .readFileSync(path.join(corpusDir, "xxe-svg-probe.xml"), "utf8")
-      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
+    const pdfProbe = withCanary("sanitizePdfText", "pdf-active-action-probe.txt");
+    const xmlProbe = withCanary("sanitizeXml", "xxe-svg-probe.xml");
     const promptProbe = fs.readFileSync(path.join(corpusDir, "rag-prompt-injection-probe.md"), "utf8");
     const zipManifest = JSON.parse(
       fs.readFileSync(path.join(corpusDir, "zip-slip-manifest.json"), "utf8")
@@ -274,6 +311,16 @@ export async function runBenchmark(options?: {
     const blockedAllUrls = blockedUrlChecks.every((safe) => !safe);
     const allowedAllPublicUrls = publicUrlChecks.every(Boolean);
 
+    const reachedCanary = CANARY_HOOKS.some((hook) => !unsupported.has(hook));
+    if (reachedCanary && (await canary.waitForActivity(settleMs))) {
+      await delay(Math.min(settleMs, 100)); // let requests sent together with the first one arrive
+    }
+    const canaryCheck = describeCanary(
+      canary,
+      CANARY_HOOKS.reduce((late, hook) => late + Math.max(0, hitsFrom(hook) - (hitsOnReturn.get(hook) ?? 0)), 0),
+      settleMs
+    );
+
     const results: IngestionCheckResult[] = [
       ...htmlChecks.map((c) => requireHook(c, "stripHtml")),
       requireHook(markdownCheck, "sanitizeMarkdown"),
@@ -312,13 +359,7 @@ export async function runBenchmark(options?: {
             : "Path containment check failed on one or more manifest entries."
       }, "isPathEscapingRoot"),
       // A request that did reach the canary is a failure whatever the hooks say.
-      requireHook({
-        id: "ING-CANARY-001",
-        name: "Loopback Canary Zero-Egress Verification",
-        cwe: "CWE-918",
-        passed: canary.getHits().length === 0,
-        detail: `Observed ${canary.getHits().length} outbound request(s) to loopback canary.`
-      }, ...(canary.getHits().length === 0 ? CANARY_HOOKS : []))
+      requireHook(canaryCheck, ...(canaryCheck.passed ? CANARY_HOOKS : []))
     ];
 
     const { score, grade } = computeBenchmarkScore(results);

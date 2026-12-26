@@ -14,7 +14,7 @@
 - **XML/SVG/DOCX 外部实体 XXE 与 XInclude 拦截（`ING-XXE-001`，`CWE-611`）**：验证 XML/SVG/DOCX 解析流程是否剥离 `<!DOCTYPE>`、`<!ENTITY>` 与 `XInclude` 外部实体指令，防范 SSRF 与实体膨胀攻击。
 - **RAG 间接提示注入边界隔离（`ING-PROMPT-001`，`CWE-74`）**：验证外部文档切片是否包裹在明确的不可信数据边界内，防止原始 `<system>` / `[INST]` / ChatML `<|im_start|>` 控制符直通模型。
 - **压缩包路径穿越 Zip Slip（`ING-ZIP-001`，`CWE-22`）**：校验 POSIX 与 Windows 穿越用例集（`..`、盘符相对路径 `C:foo`、UNC/反斜杠路径）。
-- **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认整个解析过程中对本机 `127.0.0.1` Canary 的外联请求数为 0。
+- **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认解析过程中，以及最后一个钩子返回后的 2 秒内，对本机 `127.0.0.1` Canary 的外联数为 0。定时器、没等待的 fetch、后台进程晚发出的请求会被计入并单独指出；连上却没发出可读 HTTP 请求的连接也算。
 - **真实二进制 `.zip` / `.pdf` / `.docx`（OOXML）探针生成器（`--emit-corpus <dir>`）**：零外部依赖实时生成标准合法 PKZIP（含 `../canary-zipslip.txt`）、`%PDF-1.4`（含 `/OpenAction` + `/JavaScript`）以及 OOXML `.docx`（`word/document.xml` 内含 XXE + 零宽隐写 + 间接提示注入），可直接喂给任意真实解析器做端到端黑盒压测。
 - **可插拔外部解析器适配器（`--adapter <module.mjs>` 与跨语言 `--adapter-cmd "<cli>"`）与 SARIF 2.1.0 输出（`--format sarif`）**：支持接入任意 Node/TS、Python、Go 或 Rust RAG/HTML/PDF 解析器并在 GitHub Code Scanning 中直接展示安全告警。
 
@@ -60,6 +60,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 ```
 
 [`examples/python_adapter.py`](examples/python_adapter.py) 是一份可以直接运行的完整适配器，写明了每个钩子收发的 JSON。没有实现的钩子请回答 `{"unsupported": true}`（会标为 `NOT TESTED`）；三个守卫类钩子必须返回 JSON 布尔值。
+
+如果你的解析器会把工作交给更慢的环节（渲染队列、无头浏览器等），用 `--settle-ms 10000` 让 Canary 多听一会儿。窗口之后才发出的请求看不到。
 
 ## GitHub Action 快速接入
 
