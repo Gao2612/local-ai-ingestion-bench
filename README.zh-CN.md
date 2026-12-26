@@ -61,6 +61,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 [`examples/python_adapter.py`](examples/python_adapter.py) 是一份可以直接运行的完整适配器，写明了每个钩子收发的 JSON。没有实现的钩子请回答 `{"unsupported": true}`（会标为 `NOT TESTED`）；三个守卫类钩子必须返回 JSON 布尔值。
 
+钩子抛错、返回类型不对，或超过 15 秒没有回答（`--timeout-ms` 可调），只算它自己的检查失败，报告里写明原因，其余检查照常进行。退出码：0 全部通过；1 有检查失败或未测试；2 用法错误或适配器无法启动，此时不给分数。`--adapter` 模块与基准同进程运行，里面的同步死循环无法打断；可能出现这种情况的解析器请用 `--adapter-cmd`。
+
 如果你的解析器会把工作交给更慢的环节（渲染队列、无头浏览器等），用 `--settle-ms 10000` 让 Canary 多听一会儿。窗口之后才发出的请求看不到。
 
 ## GitHub Action 快速接入

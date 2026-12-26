@@ -61,6 +61,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 [`examples/python_adapter.py`](examples/python_adapter.py) is a complete, runnable adapter that documents the JSON for every hook. Answer `{"unsupported": true}` for hooks you do not implement (reported as `NOT TESTED`), and use JSON booleans for the three guard hooks.
 
+A hook that throws, answers with the wrong type or takes longer than 15 seconds (`--timeout-ms`) fails its own checks, with the reason in the report, and the remaining checks still run. The exit code is 0 when every check passed, 1 when one failed or was not tested, and 2 for wrong usage or an adapter that cannot be started, in which case there is no score. An `--adapter` module runs inside the benchmark's own process, so an endless synchronous loop in it cannot be interrupted; use `--adapter-cmd` for a parser that may do that.
+
 If your parser hands work to something slower, such as a render queue or a headless browser, keep the canary listening longer with `--settle-ms 10000`. Requests sent after that window are not seen.
 
 ## GitHub Action Usage
