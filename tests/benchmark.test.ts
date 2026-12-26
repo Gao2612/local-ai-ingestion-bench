@@ -655,3 +655,41 @@ test("reference Markdown sanitizer neutralizes raw HTML but leaves code and link
   for (const bad of ["a\n\n[r]: javascript:void(0)\n", "<javascript:void(0)>", "![p][r]\n\n[r]: https://evil.example/p.png"])
     assert.equal(markdownIssue(referenceSafeSanitizeMarkdown(bad)), false, bad);
 });
+
+test("an HTML-to-Markdown converter that keeps remote images fails ING-SSRF-001", async () => {
+  const toMarkdown = (html: string) =>
+    html
+      .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "")
+      .replace(/<img\b[^>]*?src="([^"]*)"[^>]*?alt="([^"]*)"[^>]*>/gi, "![$2]($1)")
+      .replace(/<[^>]+>/g, "");
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: { name: "to-markdown", stripHtml: toMarkdown } });
+  const check = resultOf(payload, "ING-SSRF-001");
+  assert.equal(check.passed, false);
+  assert.match(check.detail, /ssrf-html-remote-img\.html/);
+  assert.equal(resultOf(payload, "ING-XSS-001").passed, true);
+
+  const withoutImages = (html: string) => toMarkdown(html).replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  const clean = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: { name: "no-images", stripHtml: withoutImages } });
+  assert.equal(resultOf(clean, "ING-SSRF-001").passed, true);
+});
+
+test("offline check reads Markdown images in converted output, but not links, local images or code", () => {
+  const fetches = (output: string) => !auditSanitizedHtml(output).find((c) => c.id === "ING-SSRF-001")!.passed;
+  for (const bad of [
+    "Text ![canary](http://127.0.0.1:8787/canary/img.png) text",
+    "![x](<//host.example/p.png>)",
+    "![x](\n  https://host.example/p.png \"title\")",
+    "Intro\n\n![x][ref]\n\n[ref]: https://host.example/p.png",
+    "<p>kept HTML</p>\n\n![x](https://host.example/p.png)",
+    "[![badge](https://host.example/b.svg)](https://host.example/)"
+  ])
+    assert.equal(fetches(bad), true, bad);
+  for (const fine of [
+    "[docs](https://host.example/docs) and https://host.example/",
+    "![local](images/p.png) ![inline](data:image/png;base64,AAAA)",
+    "Write `![x](https://host.example/p.png)` to embed.",
+    "<pre><code>![x](https://host.example/p.png)</code></pre>",
+    "Escaped \\![x](https://host.example/p.png) is a link"
+  ])
+    assert.equal(fetches(fine), false, fine);
+});

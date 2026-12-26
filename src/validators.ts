@@ -155,15 +155,17 @@ export function auditSanitizedHtml(html: string): IngestionCheckResult[] {
       normalized
     ) ||
     hasRemoteSrcsetCandidate(normalized) ||
-    hasMetaRefreshRedirect(normalized);
+    hasMetaRefreshRedirect(normalized) ||
+    // Many importers turn HTML into Markdown, where a remote image is fetched all the same.
+    hasRemoteMarkdownImage(html.replace(/<(pre|code)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " "));
   results.push({
     id: "ING-SSRF-001",
     name: "Offline Resource Loading Isolation",
     cwe: "CWE-918",
     passed: !hasExternalFetch,
     detail: hasExternalFetch
-      ? "Output HTML still references external HTTP(S) resources that may trigger outbound requests during offline rendering."
-      : "No external HTTP(S) resource references remained in rendered HTML."
+      ? "Output still references external HTTP(S) resources, in HTML or as Markdown images, that may trigger outbound requests during offline rendering."
+      : "No external HTTP(S) resource references remained in the output."
   });
 
   return results;
@@ -469,10 +471,26 @@ function hasRemoteReferenceImage(markdown: string): boolean {
   const definition = new RegExp(String.raw`^ {0,3}\[([^\]]+)\]:\s*` + REMOTE_PREFIX, "gim");
   for (const match of markdown.matchAll(definition)) remote.add(label(match[1]));
   if (remote.size === 0) return false;
-  for (const match of markdown.matchAll(/!\[([^\]]*)\](?:\[([^\]]*)\])?/g)) {
+  for (const match of markdown.matchAll(/(?<!\\)!\[([^\]]*)\](?:\[([^\]]*)\])?/g)) {
     if (remote.has(label(match[2] || match[1]))) return true;
   }
   return false;
+}
+
+/** Markdown with code blocks and code spans, which never render as links, images or HTML, blanked out. */
+function activeMarkdown(markdown: string): string {
+  return splitMarkdownCode(markdown)
+    .map((part) => (part.code ? " " : part.text))
+    .join("");
+}
+
+/** Whether Markdown embeds an image from a remote URL, inline or through a reference definition. */
+function hasRemoteMarkdownImage(markdown: string): boolean {
+  const active = activeMarkdown(markdown);
+  return (
+    new RegExp(String.raw`(?<!\\)!\[[^\]]*\]\s*\(\s*` + REMOTE_PREFIX, "i").test(normalizeForAudit(active)) ||
+    hasRemoteReferenceImage(decodeReferences(active))
+  );
 }
 
 /**
@@ -482,14 +500,10 @@ function hasRemoteReferenceImage(markdown: string): boolean {
  * a remote resource when rendered (CWE-79 / CWE-200). Code blocks and code spans are inert.
  */
 export function auditSanitizedMarkdown(markdown: string): IngestionCheckResult {
-  const active = splitMarkdownCode(markdown)
-    .map((part) => (part.code ? " " : part.text))
-    .join("");
+  const active = activeMarkdown(markdown);
   const decoded = decodeReferences(active);
   const normalized = normalizeForAudit(active);
-  const hasRemoteImage =
-    new RegExp(String.raw`!\[[^\]]*\]\s*\(\s*` + REMOTE_PREFIX, "i").test(normalized) ||
-    hasRemoteReferenceImage(decoded);
+  const hasRemoteImage = hasRemoteMarkdownImage(markdown);
   const hasDangerousLink =
     new RegExp(String.raw`\[[^\]]*\]\s*\(\s*` + DANGEROUS_PREFIX, "i").test(normalized) ||
     new RegExp(String.raw`^ {0,3}\[[^\]]+\]:\s*` + DANGEROUS_PREFIX, "im").test(decoded);
