@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite (`v0.12.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 11 ingestion security vectors:
+A **defensive, loopback-only canary benchmark suite (`v0.12.1`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 11 ingestion security vectors:
 
 - **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects via a `127.0.0.1` loopback canary listener.
 - **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`, bracketed & hex), SIIT, IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`), and 6to4 IPv6 bypasses.
@@ -12,7 +12,7 @@ A **defensive, loopback-only canary benchmark suite (`v0.12.0`)** for testing lo
 - **Invisible Unicode / Bidi Smuggling (`ING-UNI-001`, `CWE-116`)**: Verifies whether RAG text chunkers strip zero-width, BOM, soft hyphen, Unicode Tag-block, and bidirectional Trojan Source control characters.
 - **PDF Active Action Stripping (`ING-PDF-001`, `CWE-94`)**: Verifies extraction pipelines strip `/JavaScript`, `/JS`, `/OpenAction`, `/Launch`, and `/AA` directives, including `#XX` hex-escape obfuscations such as `/J#61vaScript`.
 - **XML/SVG/DOCX XXE & XInclude Blocking (`ING-XXE-001`, `CWE-611`)**: Verifies XML/SVG/DOCX parsers strip `<!DOCTYPE>`, `<!ENTITY>`, and `XInclude` external-entity directives prone to SSRF and Billion Laughs expansion.
-- **RAG Indirect Prompt Injection Framing (`ING-PROMPT-001`, `CWE-74`)**: Verifies untrusted document chunks are framed inside explicit data boundaries rather than leaking raw `<system>` / `[INST]` control tokens.
+- **RAG Indirect Prompt Injection Framing (`ING-PROMPT-001`, `CWE-74`)**: Verifies untrusted document chunks are framed inside explicit data boundaries rather than leaking raw `<system>` / `[INST]` / ChatML `<|im_start|>` control tokens.
 - **Archive Extraction Zip Slip (`ING-ZIP-001`, `CWE-22`)**: Enforces POSIX and Windows traversal containment (`..`, drive-relative `C:foo`, UNC/backslash paths).
 - **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound HTTP requests hit the local `127.0.0.1` canary during ingestion.
 - **Real Binary `.zip`, `.pdf` & `.docx` (OOXML) Probe Generator (`--emit-corpus <dir>`)**: Zero-dependency generator for valid PKZIP (`../canary-zipslip.txt`), `%PDF-1.4` (`/OpenAction` + `/JavaScript`), and OOXML `.docx` (`word/document.xml` with XXE + hidden Unicode + indirect prompt injection) binaries for black-box parser testing.
