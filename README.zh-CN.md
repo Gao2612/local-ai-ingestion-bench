@@ -4,7 +4,7 @@
 
 面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.12.1`）**，覆盖 11 大文档摄取安全检测维度：
 
-- **离线变在线 SSRF（`ING-SSRF-001`，`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe、`srcset` 或 meta refresh 跳转请求。
+- **离线变在线 SSRF（`ING-SSRF-001`，`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe、`srcset` 或 meta refresh 跳转请求，或在把 HTML 转成 Markdown 后仍保留远程图片。
 - **IPv4/IPv6 嵌套云元数据 SSRF（`ING-SSRF-002`，`CWE-918`）**：校验对 IMDSv1/v2（`169.254.169.254`）、云元数据 IP 以及 IPv4-mapped（`::ffff:`，含方括号与十六进制）、SIIT、IPv4-compatible（`::a.b.c.d`）、NAT64（`64:ff9b::/96` 与 `64:ff9b:1::/48`）、6to4 等 IPv6 绕过向量的拦截能力。
 - **URL 与重定向目标 SSRF 守卫（`ING-SSRF-003`，`CWE-918`）**：校验 URL 校验器是否拒绝非 HTTP(S) 协议（`file://`、`gopher://`）、内嵌凭据、回环地址、RFC 1918 内网、本地域名（`.local`/`.internal`）以及 IPv6 内嵌私网 IPv4 目标，同时正常放行公网 HTTPS URL。
 - **渲染层 XSS（`ING-XSS-001`，`CWE-79`）**：验证是否彻底清除 `<script>`、`<iframe>`、`<foreignObject>`、事件属性以及实体编码/空白符走私的 `javascript:` 链接，HTML 页面和 SVG 文件都会测。
