@@ -41,7 +41,8 @@ def to_text(value):
 def sanitize_markdown(value):
     value = re.sub(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])", "[image removed]", value)
     value = re.sub(r"^\s*\[[^\]]+\]:.*$", "", value, flags=re.M)
-    return re.sub(r"\[([^\]]*)\]\(\s*(?!https?://)[^)]*\)+", r"\1", value)
+    value = re.sub(r"\[([^\]]*)\]\(\s*(?!https?://)[^)]*\)+", r"\1", value)
+    return re.sub(r"<(?=[a-z/!?])(?!https?://)", "&lt;", value, flags=re.I)  # raw HTML becomes text
 
 
 def sanitize_pdf(value):

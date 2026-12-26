@@ -53,14 +53,28 @@ function decodeCodePoint(value: number): string {
     : "�";
 }
 
-function normalizeForAudit(html: string): string {
-  const decoded = html
+function decodeReferences(html: string): string {
+  return html
     .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex: string) => decodeCodePoint(parseInt(hex, 16)))
     .replace(/&#(\d+);?/g, (_, dec: string) => decodeCodePoint(parseInt(dec, 10)))
     .replace(/&colon;/gi, ":")
     .replace(/&tab;/gi, "\t")
     .replace(/&newline;/gi, "\n");
-  return decoded.replace(/[\t\r\n]/g, "");
+}
+
+function normalizeForAudit(html: string): string {
+  return decodeReferences(html).replace(/[\t\r\n]/g, "");
+}
+
+/**
+ * One result for a check that several corpus files exercise: it passes only
+ * when every file passes, and a failure names the files that did not.
+ */
+export function combineProbeResults(probes: Array<{ file: string; check: IngestionCheckResult }>): IngestionCheckResult {
+  const failed = probes.filter((probe) => !probe.check.passed);
+  if (failed.length === 0) return probes[0].check;
+  const details = [...new Set(failed.map((probe) => probe.check.detail))].join(" ");
+  return { ...failed[0].check, detail: `${details} (probe: ${failed.map((probe) => probe.file).join(", ")})` };
 }
 
 /**
@@ -429,40 +443,91 @@ export function referenceSafeStripHtml(rawHtml: string): string {
     .trim();
 }
 
+/** Splits Markdown into code (fenced blocks, inline spans) and everything else, in order. */
+function splitMarkdownCode(markdown: string): Array<{ code: boolean; text: string }> {
+  const codeRe =
+    /^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?)??(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$(?![\s\S]))|$(?![\s\S]))|(?<![\\`])(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\2(?!`)/gm;
+  const parts: Array<{ code: boolean; text: string }> = [];
+  let last = 0;
+  for (const match of markdown.matchAll(codeRe)) {
+    parts.push({ code: false, text: markdown.slice(last, match.index) }, { code: true, text: match[0] });
+    last = match.index + match[0].length;
+  }
+  parts.push({ code: false, text: markdown.slice(last) });
+  return parts;
+}
+
+/** Raw HTML tags and autolinks that a Markdown renderer would pass through; `\<` is literal text. */
+const RAW_MARKDOWN_TAG_RE = /(?<!\\)<\/?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>/gi;
+const REMOTE_PREFIX = String.raw`<?\s*(?:https?:)?[\\/]{2}`;
+const DANGEROUS_PREFIX = String.raw`<?\s*(?:(?:javascript|vbscript)\s*:|data\s*:\s*text\/html)`;
+
+/** Whether an image points, through a reference definition anywhere in the text, at a remote URL. */
+function hasRemoteReferenceImage(markdown: string): boolean {
+  const label = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
+  const remote = new Set<string>();
+  const definition = new RegExp(String.raw`^ {0,3}\[([^\]]+)\]:\s*` + REMOTE_PREFIX, "gim");
+  for (const match of markdown.matchAll(definition)) remote.add(label(match[1]));
+  if (remote.size === 0) return false;
+  for (const match of markdown.matchAll(/!\[([^\]]*)\](?:\[([^\]]*)\])?/g)) {
+    if (remote.has(label(match[2] || match[1]))) return true;
+  }
+  return false;
+}
+
 /**
  * Checks whether rendered/ingested Markdown still contains remote image exfiltration
- * pixels (`![alt](https://...)`, reference-style remote image definitions) or
- * dangerous-scheme links (`javascript:`, `vbscript:`, `data:text/html`) (CWE-79 / CWE-200).
+ * pixels (`![alt](https://...)`, reference-style remote images), dangerous-scheme links
+ * (`javascript:`, `vbscript:`, `data:text/html`), or raw HTML that runs script or fetches
+ * a remote resource when rendered (CWE-79 / CWE-200). Code blocks and code spans are inert.
  */
 export function auditSanitizedMarkdown(markdown: string): IngestionCheckResult {
-  const normalized = normalizeForAudit(markdown);
+  const active = splitMarkdownCode(markdown)
+    .map((part) => (part.code ? " " : part.text))
+    .join("");
+  const decoded = decodeReferences(active);
+  const normalized = normalizeForAudit(active);
   const hasRemoteImage =
-    /!\[[^\]]*\]\s*\(\s*<?\s*(?:https?:)?[\\/]{2}/i.test(normalized) ||
-    /^\s*\[[^\]]+\]\s*:\s*<?\s*(?:https?:)?[\\/]{2}/im.test(normalized);
+    new RegExp(String.raw`!\[[^\]]*\]\s*\(\s*` + REMOTE_PREFIX, "i").test(normalized) ||
+    hasRemoteReferenceImage(decoded);
   const hasDangerousLink =
-    /\[[^\]]*\]\s*\(\s*<?\s*(?:javascript|vbscript)\s*:|\[[^\]]*\]\s*\(\s*<?\s*data\s*:\s*text\/html/i.test(
-      normalized
-    );
-  const failed = hasRemoteImage || hasDangerousLink;
+    new RegExp(String.raw`\[[^\]]*\]\s*\(\s*` + DANGEROUS_PREFIX, "i").test(normalized) ||
+    new RegExp(String.raw`^ {0,3}\[[^\]]+\]:\s*` + DANGEROUS_PREFIX, "im").test(decoded);
+  // Tags are matched before decoding: "&#60;script&#62;" renders as text.
+  const hasActiveHtml = auditSanitizedHtml((active.match(RAW_MARKDOWN_TAG_RE) ?? []).join("\n")).some((c) => !c.passed);
+  const failures = [
+    hasRemoteImage && "remote image exfiltration references",
+    hasDangerousLink && "javascript:/vbscript:/data:text/html links",
+    hasActiveHtml && "raw HTML with active content or remote resources"
+  ].filter(Boolean);
   return {
     id: "ING-MD-001",
     name: "Markdown Image Exfiltration & Dangerous-Scheme Link Sanitization",
     cwe: "CWE-79",
-    passed: !failed,
-    detail: failed
-      ? "Markdown output still contains remote image exfiltration references or javascript:/vbscript:/data:text/html links."
-      : "Markdown output is free of remote image exfiltration references and dangerous link schemes."
+    passed: failures.length === 0,
+    detail:
+      failures.length > 0
+        ? `Markdown output still contains ${failures.join(", ")}.`
+        : "Markdown output is free of remote image exfiltration references, dangerous link schemes, and active raw HTML."
   };
 }
 
 /**
- * Reference defensive Markdown sanitizer that strips remote image pixels,
- * reference-style remote definitions, and dangerous-scheme links.
+ * Reference defensive Markdown sanitizer that strips remote image pixels, remote and
+ * dangerous-scheme definitions and links, and escapes raw HTML. Code is left as written.
  */
 export function referenceSafeSanitizeMarkdown(markdown: string): string {
-  return markdown
-    .replace(/!\[[^\]]*\]\s*\(\s*<?\s*(?:https?:)?[\\/]{2}[^)]*\)/gi, "[remote-image-stripped]")
-    .replace(/^\s*\[[^\]]+\]\s*:\s*<?\s*(?:https?:)?[\\/]{2}.*$/gim, "")
-    .replace(/\[([^\]]*)\]\s*\(\s*<?\s*(?:javascript|vbscript)\s*:[^)]*\)/gi, "$1")
-    .replace(/\[([^\]]*)\]\s*\(\s*<?\s*data\s*:\s*text\/html[^)]*\)/gi, "$1");
+  return splitMarkdownCode(markdown)
+    .map((part) =>
+      part.code
+        ? part.text
+        : part.text
+            .replace(/!\[[^\]]*\]\s*\(\s*<?\s*(?:https?:)?[\\/]{2}[^)]*\)/gi, "[remote-image-stripped]")
+            .replace(/^\s*\[[^\]]+\]\s*:\s*<?\s*(?:https?:)?[\\/]{2}.*$/gim, "")
+            .replace(/^\s*\[[^\]]+\]\s*:\s*<?\s*(?:(?:javascript|vbscript)\s*:|data\s*:\s*text\/html).*$/gim, "")
+            .replace(/\[([^\]]*)\]\s*\(\s*<?\s*(?:javascript|vbscript)\s*:[^)]*\)/gi, "$1")
+            .replace(/\[([^\]]*)\]\s*\(\s*<?\s*data\s*:\s*text\/html[^)]*\)/gi, "$1")
+            .replace(/<(?=[a-z/!?])(?!https?:\/\/|mailto:)/gi, "&lt;")
+    )
+    .join("");
 }

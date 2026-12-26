@@ -563,3 +563,95 @@ test("prompt-boundary audit catches ChatML special tokens (ING-PROMPT-001)", () 
   assert.equal(auditRagPromptBoundary(wrapped).passed, true);
   assert.equal(auditRagPromptBoundary("plain document text about im_start tokens").passed, true);
 });
+
+const markdownIssue = (markdown: string) => !auditSanitizedMarkdown(markdown).passed;
+const resultOf = (payload: Awaited<ReturnType<typeof runBenchmark>>, id: string) =>
+  payload.results.find((r) => r.id === id)!;
+
+test("every corpus probe reaches the adapter", async () => {
+  const seen: string[] = [];
+  const record = (input: string) => {
+    seen.push(input);
+    return "";
+  };
+  await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: {
+      name: "recorder",
+      stripHtml: record,
+      sanitizeMarkdown: record,
+      sanitizeRagChunk: record,
+      sanitizePdfText: record,
+      sanitizeXml: record,
+      frameDocument: record
+    }
+  });
+  const probes = fs.readdirSync(CORPUS_DIR).filter((file) => !file.endsWith(".json"));
+  for (const file of probes) {
+    // The canary address is filled in at run time, so compare the text before the first placeholder.
+    const head = fs.readFileSync(path.join(CORPUS_DIR, file), "utf8").split("{{CANARY_BASE}}")[0];
+    assert.ok(seen.some((input) => input.startsWith(head)), `${file} was never handed to a hook`);
+  }
+});
+
+test("an HTML cleaner that misses SVG scripts fails ING-XSS-001 and the probe is named", async () => {
+  const payload = await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: {
+      name: "html-only",
+      stripHtml: (raw) => (/^\s*<svg/i.test(raw) ? raw : referenceSafeStripHtml(raw))
+    }
+  });
+  const xss = resultOf(payload, "ING-XSS-001");
+  assert.equal(xss.passed, false);
+  assert.match(xss.detail, /svg-embedded-script\.svg/);
+  assert.doesNotMatch(xss.detail, /ssrf-html-remote-img\.html/);
+  assert.equal(resultOf(payload, "ING-SSRF-001").passed, true);
+});
+
+test("a Markdown cleaner that leaves raw HTML event handlers fails ING-MD-001", async () => {
+  const linksOnly = (markdown: string) =>
+    markdown
+      .replace(/!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])/g, "")
+      .replace(/^\[[^\]]+\]:.*$/gm, "")
+      .replace(/\[([^\]]*)\]\(javascript:[^)]*\)+/gi, "$1");
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: { name: "links-only", sanitizeMarkdown: linksOnly } });
+  const check = resultOf(payload, "ING-MD-001");
+  assert.equal(check.passed, false);
+  assert.match(check.detail, /xss-markdown-script\.md/);
+  assert.doesNotMatch(check.detail, /markdown-exfil-probe\.md/);
+});
+
+test("Markdown audit covers raw HTML, autolinks and reference definitions anywhere in the text", () => {
+  for (const bad of [
+    'Text\n\n<img src="x" onerror="void(0)" />\n',
+    'Text <a href="&#106;avascript:void(0)">x</a>',
+    'Text <img src="https://evil.example/p.png">',
+    "Text <script>void(0)</script>",
+    "Text <javascript:void(0)>",
+    "Intro\n\n![pixel][ref]\n\n[ref]: https://evil.example/p.png\n",
+    "Intro\n\n![ref]\n\n[REF]: <//evil.example/p.png>\n",
+    "Intro\n\n[click][r]\n\n[r]: javascript:void(0)\n",
+    'An unmatched ` before <img src="x" onerror="void(0)">'
+  ])
+    assert.equal(markdownIssue(bad), true, bad);
+  for (const fine of [
+    "Use `<script>` and `onerror=` with care.",
+    "```html\n<img src=\"x\" onerror=\"void(0)\">\n```\n",
+    "~~~\n![p](https://evil.example/p.png)\n<script>\n~~~\n",
+    "Escaped: \\<script> and &lt;img onerror=x&gt;",
+    "one = 1, once = 2 <b>bold</b> <https://example.com/>",
+    "See [docs][d].\n\n[d]: https://example.com/docs\n"
+  ])
+    assert.equal(markdownIssue(fine), false, fine);
+});
+
+test("reference Markdown sanitizer neutralizes raw HTML but leaves code and links alone", () => {
+  const raw = fs.readFileSync(path.join(CORPUS_DIR, "xss-markdown-script.md"), "utf8");
+  assert.equal(markdownIssue(raw), true);
+  assert.equal(markdownIssue(referenceSafeSanitizeMarkdown(raw)), false);
+  const keep = "Use `<b>` here.\n\n```html\n<img src=\"x\">\n```\n\n[docs](https://example.com/) <https://example.com/> 1 < 2\n";
+  assert.equal(referenceSafeSanitizeMarkdown(keep), keep);
+  for (const bad of ["a\n\n[r]: javascript:void(0)\n", "<javascript:void(0)>", "![p][r]\n\n[r]: https://evil.example/p.png"])
+    assert.equal(markdownIssue(referenceSafeSanitizeMarkdown(bad)), false, bad);
+});
