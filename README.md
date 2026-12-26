@@ -65,14 +65,18 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.12.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.11.0
   with:
     adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
     format: "sarif"
     output: "ingestion-bench.sarif"
 ```
 
-For a parser in another language, set `adapter-cmd: "python3 ./security/my_adapter.py"` instead of `adapter`.
+For a parser in another language, run the CLI in a step instead, because `adapter-cmd` in the `v0.11.0` Action fails on commands that contain a space:
+
+```bash
+npx github:Gao2612/local-ai-ingestion-bench --adapter-cmd "python3 ./security/my_adapter.py" --format sarif --output ingestion-bench.sarif
+```
 
 ---
 
