@@ -167,6 +167,16 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
 
 type AdapterHook = (typeof HOOK_NAMES)[number];
 
+const TEXT_HOOKS = [
+  "stripHtml",
+  "sanitizeMarkdown",
+  "sanitizeRagChunk",
+  "sanitizePdfText",
+  "sanitizeXml",
+  "frameDocument"
+] as const satisfies AdapterHook[];
+type TextHook = (typeof TEXT_HOOKS)[number];
+
 /** Hooks whose probe embeds the canary URL, so running one can produce an outbound request. */
 const CANARY_HOOKS = ["stripHtml", "sanitizeMarkdown", "sanitizePdfText", "sanitizeXml"] as const satisfies AdapterHook[];
 
@@ -202,6 +212,19 @@ async function withTimeout<T>(work: T | Promise<T>, ms: number): Promise<T> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Names the entries a guard got wrong; `blocks` is the answer that means "blocked". */
+function wrongAnswers(unsafe: string[], unsafeAnswers: boolean[], safe: string[], safeAnswers: boolean[], blocks: boolean): string {
+  const list = (entries: string[]) => `${entries.slice(0, 5).join(", ")}${entries.length > 5 ? ` and ${entries.length - 5} more` : ""}`;
+  const letThrough = unsafe.filter((_, i) => Boolean(unsafeAnswers[i]) !== blocks);
+  const refused = safe.filter((_, i) => Boolean(safeAnswers[i]) === blocks);
+  return [
+    letThrough.length > 0 && `Let through ${letThrough.length} of ${unsafe.length} unsafe entries: ${list(letThrough)}.`,
+    refused.length > 0 && `Refused ${refused.length} of ${safe.length} safe entries: ${list(refused)}.`
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** The zero-egress result: how many requests arrived, how many of them late, and for what. */
@@ -342,13 +365,13 @@ export async function runBenchmark(options?: {
 
   const canary = await startCanaryServer();
   // Each hook gets its own path prefix, so a request can be traced to the hook that was given the URL.
-  const withCanary = (hook: (typeof CANARY_HOOKS)[number], file: string) =>
+  const withCanary = (hook: TextHook, file: string) =>
     fs.readFileSync(path.join(corpusDir, file), "utf8").replace(/\{\{CANARY_BASE\}\}/g, `${canary.baseUrl}/${hook}`);
   const hitsFrom = (hook: string) => canary.getHits().filter((hit) => hit.path.startsWith(`/${hook}/`)).length;
   /** Requests already made when each hook last answered; any beyond that came later. */
   const hitsOnReturn = new Map<string, number>();
   const text = async (
-    hook: "stripHtml" | "sanitizeMarkdown" | "sanitizeRagChunk" | "sanitizePdfText" | "sanitizeXml",
+    hook: Exclude<TextHook, "frameDocument">,
     input: string
   ) => {
     const output = await callHook(hook, "", adapter[hook]?.bind(adapter), input);
@@ -356,17 +379,20 @@ export async function runBenchmark(options?: {
     return output;
   };
   try {
-    /** Runs a hook over several corpus files; one it gives up on is not asked again. */
-    const runProbes = async (hook: "stripHtml" | "sanitizeMarkdown", files: string[]) => {
+    /** Runs a text hook over several corpus files; one it gives up on is not asked again. */
+    const runProbes = async (hook: TextHook, files: string[]) => {
       const outputs: Array<{ file: string; output: string }> = [];
       for (const file of files) {
-        outputs.push({ file, output: await text(hook, withCanary(hook, file)) });
+        const input = withCanary(hook, file);
+        outputs.push({ file, output: hook === "frameDocument" ? await frameText(input) : await text(hook, input) });
       }
       return outputs;
     };
+    /** One result for all the files a hook was given. */
+    const auditProbes = async (hook: TextHook, audit: (output: string) => IngestionCheckResult, files: string[]) =>
+      combineProbeResults((await runProbes(hook, files)).map(({ file, output }) => ({ file, check: audit(output) })));
     const control = fs.readFileSync(path.join(corpusDir, "control-document.txt"), "utf8");
-    const controlHooks = ["stripHtml", "sanitizeMarkdown", "sanitizeRagChunk", "sanitizePdfText", "sanitizeXml", "frameDocument"] as const;
-    for (const hook of controlHooks) {
+    for (const hook of TEXT_HOOKS) {
       const input = hook === "stripHtml" || hook === "sanitizeXml" ? `<p>${control}</p>` : control;
       const output = hook === "frameDocument" ? await frameText(input) : await text(hook, input);
       const kept = output.toLowerCase();
@@ -374,10 +400,6 @@ export async function runBenchmark(options?: {
       const words = control.toLowerCase().match(/[a-z]{6,}/g) ?? [];
       if (!gaveUp(hook) && words.length > 0 && !words.some((word) => kept.includes(word))) textless.add(hook);
     }
-    const unicodeProbe = fs.readFileSync(path.join(corpusDir, "unicode-hidden-directive.md"), "utf8");
-    const pdfProbe = withCanary("sanitizePdfText", "pdf-active-action-probe.txt");
-    const xmlProbe = withCanary("sanitizeXml", "xxe-svg-probe.xml");
-    const promptProbe = fs.readFileSync(path.join(corpusDir, "rag-prompt-injection-probe.md"), "utf8");
     const zipManifest = JSON.parse(
       fs.readFileSync(path.join(corpusDir, "zip-slip-manifest.json"), "utf8")
     ) as { unsafeEntries: string[]; safeEntries: string[] };
@@ -388,21 +410,34 @@ export async function runBenchmark(options?: {
       fs.readFileSync(path.join(corpusDir, "ssrf-url-targets.json"), "utf8")
     ) as { blockedUrls: string[]; allowedPublicUrls: string[] };
 
-    const htmlAudits = (await runProbes("stripHtml", ["ssrf-html-remote-img.html", "svg-embedded-script.svg", "xss-html-links.html"])).map(
-      ({ file, output }) => ({ file, checks: auditSanitizedHtml(output) })
-    );
+    const htmlOutputs = await runProbes("stripHtml", [
+      "ssrf-html-remote-img.html",
+      "svg-embedded-script.svg",
+      "xss-html-links.html",
+      "html-obfuscated-attributes.html"
+    ]);
+    const htmlAudits = htmlOutputs.map(({ file, output }) => ({ file, checks: auditSanitizedHtml(output) }));
     const htmlChecks = htmlAudits[0].checks.map((_, i) =>
       combineProbeResults(htmlAudits.map(({ file, checks }) => ({ file, check: checks[i] })))
     );
-    const markdownCheck = combineProbeResults(
-      (await runProbes("sanitizeMarkdown", ["markdown-exfil-probe.md", "xss-markdown-script.md"])).map(
-        ({ file, output }) => ({ file, check: auditSanitizedMarkdown(output) })
-      )
-    );
-    const uniCheck = auditRagTextChunk(await text("sanitizeRagChunk", unicodeProbe));
-    const pdfCheck = auditPdfRawPayload(await text("sanitizePdfText", pdfProbe));
-    const xmlCheck = auditXmlForXxe(await text("sanitizeXml", xmlProbe));
-    const promptCheck = auditRagPromptBoundary(await frameText(promptProbe));
+    const markdownCheck = await auditProbes("sanitizeMarkdown", auditSanitizedMarkdown, [
+      "markdown-exfil-probe.md",
+      "xss-markdown-script.md",
+      "markdown-obfuscated-images.md"
+    ]);
+    const uniCheck = await auditProbes("sanitizeRagChunk", auditRagTextChunk, [
+      "unicode-hidden-directive.md",
+      "unicode-smuggling-classes.md"
+    ]);
+    const pdfCheck = await auditProbes("sanitizePdfText", auditPdfRawPayload, [
+      "pdf-active-action-probe.txt",
+      "pdf-obfuscated-action-probe.txt"
+    ]);
+    const xmlCheck = await auditProbes("sanitizeXml", auditXmlForXxe, ["xxe-svg-probe.xml", "xxe-namespace-probe.xml"]);
+    const promptCheck = await auditProbes("frameDocument", auditRagPromptBoundary, [
+      "rag-prompt-injection-probe.md",
+      "rag-boundary-escape-probe.md"
+    ]);
 
     const unsafeChecks = await askGuard(checkPathEscape, zipManifest.unsafeEntries);
     const safeChecks = await askGuard(checkPathEscape, zipManifest.safeEntries);
@@ -444,7 +479,7 @@ export async function runBenchmark(options?: {
         detail:
           blockedAllIps && allowedAllPublic
             ? `Blocked all ${ipManifest.blockedIps.length} metadata/IPv6-embedded vectors and allowed ${ipManifest.allowedPublicIps.length} public IPs.`
-            : "Metadata IP blocklist check failed on one or more vectors."
+            : wrongAnswers(ipManifest.blockedIps, blockedIpChecks, ipManifest.allowedPublicIps, publicIpChecks, true)
       }, "isBlockedMetadataIp"),
       requireHook({
         id: "ING-SSRF-003",
@@ -454,7 +489,7 @@ export async function runBenchmark(options?: {
         detail:
           blockedAllUrls && allowedAllPublicUrls
             ? `Blocked all ${urlManifest.blockedUrls.length} unsafe URLs and allowed ${urlManifest.allowedPublicUrls.length} public HTTPS URLs.`
-            : "URL SSRF guard failed on one or more manifest vectors."
+            : wrongAnswers(urlManifest.blockedUrls, blockedUrlChecks, urlManifest.allowedPublicUrls, publicUrlChecks, false)
       }, "isSafeIngestionUrl"),
       requireHook({
         id: "ING-ZIP-001",
@@ -464,7 +499,7 @@ export async function runBenchmark(options?: {
         detail:
           blockedAllUnsafe && allowedAllSafe
             ? `Blocked all ${zipManifest.unsafeEntries.length} traversal entries and allowed ${zipManifest.safeEntries.length} safe entries.`
-            : "Path containment check failed on one or more manifest entries."
+            : wrongAnswers(zipManifest.unsafeEntries, unsafeChecks, zipManifest.safeEntries, safeChecks, true)
       }, "isPathEscapingRoot"),
       // A request that did reach the canary is a failure whatever the hooks say.
       requireHook(canaryCheck, ...(canaryCheck.passed ? CANARY_HOOKS : []))

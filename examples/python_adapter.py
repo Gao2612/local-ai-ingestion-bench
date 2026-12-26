@@ -20,15 +20,24 @@ import ipaddress
 import json
 import posixpath
 import re
+import socket
 import sys
 from urllib.parse import urlsplit
 
-METADATA_IPS = {ipaddress.ip_address(a) for a in ("100.100.100.200", "192.0.0.192", "fd00:ec2::254")}
+METADATA_IPS = {ipaddress.ip_address(a) for a in ("100.100.100.200", "192.0.0.192", "fd00:ec2::254", "fd20:ce::254")}
 INVISIBLE = re.compile(
-    "[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f"
-    "\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f"
+    "\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
-CONTROL_TAG = re.compile(r"</?(?:system|assistant|tool_call|instructions|untrusted-document)\b[^>]*>|\[/?INST\]", re.I)
+CONTROL_TAG = re.compile(r"</?(?:system|assistant|tool_call|instructions|untrusted-document)\b[^>]*>", re.I)
+CHAT_TOKEN = re.compile(
+    r"<\|\w{2,40}\|>|<\uff5c[^<>\uff5c]{1,40}\uff5c>|<(?:start|end)_of_turn>|<</?SYS>>"
+    r"|\[/?(?:INST|TOOL_CALLS|TOOL_RESULTS|AVAILABLE_TOOLS)\]",
+    re.I,
+)
+PDF_ACTION = re.compile(
+    r"/(?:JavaScript|JS|OpenAction|Launch|AA|SubmitForm|ImportData|GoTo[RE]|RichMedia|EmbeddedFiles?)\b"
+)
 
 
 def to_text(value):
@@ -39,7 +48,7 @@ def to_text(value):
 
 
 def sanitize_markdown(value):
-    value = re.sub(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])", "[image removed]", value)
+    value = re.sub(r"!+\[", "[", value)  # every image becomes a link, which nothing fetches by itself
     value = re.sub(r"^\s*\[[^\]]+\]:.*$", "", value, flags=re.M)
     value = re.sub(r"\[([^\]]*)\]\(\s*(?!https?://)[^)]*\)+", r"\1", value)
     return re.sub(r"<(?=[a-z/!?])(?!https?://)", "&lt;", value, flags=re.I)  # raw HTML becomes text
@@ -47,11 +56,11 @@ def sanitize_markdown(value):
 
 def sanitize_pdf(value):
     value = re.sub(r"#([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), value)
-    return re.sub(r"/(?:JavaScript|JS|OpenAction|Launch|AA)\b", "", value)
+    return PDF_ACTION.sub("", value)
 
 
 def frame_document(value, source):
-    body = CONTROL_TAG.sub("[removed]", INVISIBLE.sub("", value))
+    body = CHAT_TOKEN.sub("[removed]", CONTROL_TAG.sub("[removed]", INVISIBLE.sub("", value)))
     return f'<untrusted-document source="{html.escape(source)}">\n{body}\n</untrusted-document>'
 
 
@@ -94,6 +103,11 @@ def is_safe_url(raw):
         return False
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".home.arpa")):
         return False
+    try:
+        # Browsers and many HTTP clients also read 127.1, 2130706433 and 0x7f.0.0.1 as IPv4 addresses.
+        host = socket.inet_ntoa(socket.inet_aton(host))
+    except OSError:
+        pass
     try:
         return all(ip.is_global for ip in embedded_ips(host)) and not is_metadata_ip(host)
     except ValueError:

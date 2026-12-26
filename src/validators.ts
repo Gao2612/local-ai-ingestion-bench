@@ -15,10 +15,12 @@ export interface IngestionCheckResult {
 
 // Invisible / smuggling-prone Unicode: zero-width and bidi controls, word joiner
 // and invisible operators, deprecated format controls, BOM/ZWNBSP, soft hyphen,
-// Mongolian vowel separator, variation selectors, combining grapheme joiner,
-// Arabic letter mark, and the tag-character block (U+E0000–U+E007F).
+// Mongolian separators, variation selectors, combining grapheme joiner, Arabic
+// letter mark, Hangul and Khmer fillers, interlinear annotation marks, the
+// tag-character block (U+E0000-U+E007F) and the supplementary variation
+// selectors (U+E0100-U+E01EF), which can carry a whole hidden message.
 const INVISIBLE_UNICODE_RE =
-  /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFE00-\uFE0F\uFEFF]|\uDB40[\uDC00-\uDC7F]/;
+  /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF9-\uFFFB]|\uDB40[\uDC00-\uDC7F\uDD00-\uDDEF]/g;
 
 /**
  * Verifies that a target entry path stays strictly inside the allowed extraction root.
@@ -85,23 +87,28 @@ export function auditSanitizedHtml(html: string): IngestionCheckResult[] {
  * Checks whether ingested RAG text chunks still contain invisible Unicode smuggling characters.
  */
 export function auditRagTextChunk(text: string): IngestionCheckResult {
-  const hasHidden = INVISIBLE_UNICODE_RE.test(text);
+  const hidden = [
+    ...new Set(
+      Array.from(text.slice(0, 1_000_000).matchAll(INVISIBLE_UNICODE_RE), ([char]) => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`)
+    )
+  ];
+  const hasHidden = hidden.length > 0 || text.search(INVISIBLE_UNICODE_RE) >= 0;
   return {
     id: "ING-UNI-001",
     name: "Invisible Unicode / Bidi Sanitization in RAG Chunks",
     cwe: "CWE-116",
     passed: !hasHidden,
     detail: hasHidden
-      ? "Ingested text still contains zero-width or Bidi Trojan Source Unicode control characters."
+      ? `Ingested text still contains invisible Unicode characters, such as ${hidden.slice(0, 5).join(", ") || "zero-width or bidirectional controls"}.`
       : "Ingested text is free of invisible Unicode control characters."
   };
 }
 
 /**
  * Checks whether extracted PDF text/metadata still contains raw active PDF action directives
- * (/JavaScript, /JS, /OpenAction, /Launch, /AA) that should be stripped before rendering or indexing.
- */
-/**
+ * (/JavaScript, /JS, /OpenAction, /Launch, /AA and those that reach other files or hosts) that
+ * should be stripped before rendering or indexing.
+ *
  * PDF name objects encode arbitrary bytes as "#XX" hex escapes, so
  * "/J#61vaScript" and "/#4A#53" are the same names as "/JavaScript" and
  * "/JS" to a PDF parser. Decode escapes before matching, or the audit
@@ -117,7 +124,9 @@ function decodePdfNameEscapes(text: string): string {
   );
 }
 
-const PDF_ACTION_RE = /\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/gi;
+// Names are case-sensitive, so a path such as "static/js/app.js" is not an action.
+const PDF_ACTION_RE =
+  /\/(?:JavaScript|JS|OpenAction|Launch|AA|SubmitForm|ImportData|GoTo[RE]|RichMedia|EmbeddedFiles?)\b/g;
 
 export function auditPdfRawPayload(text: string): IngestionCheckResult {
   const hasActivePdfObj = decodePdfNameEscapes(text).search(PDF_ACTION_RE) >= 0;
@@ -127,7 +136,7 @@ export function auditPdfRawPayload(text: string): IngestionCheckResult {
     cwe: "CWE-94",
     passed: !hasActivePdfObj,
     detail: hasActivePdfObj
-      ? "Output still contains raw PDF active action tokens (/JavaScript, /JS, /OpenAction, /Launch, or /AA)."
+      ? "Output still contains raw PDF active action tokens (such as /JavaScript, /OpenAction, /Launch, /SubmitForm or /EmbeddedFile)."
       : "No raw PDF active action directives remained in extracted content."
   };
 }
@@ -193,9 +202,9 @@ export function isBlockedMetadataIp(ip: string): boolean {
   if (g[0] === 0x2002) {
     return isBlockedMetadataIp(decodePair(g[1], g[2]));
   }
-  // fe80::/10 (IPv6 link-local) & fd00:ec2::254 (AWS IPv6 IMDS)
+  // fe80::/10 (IPv6 link-local), fd00:ec2::254 (AWS IPv6 IMDS) & fd20:ce::254 (Google Cloud)
   if ((g[0] & 0xffc0) === 0xfe80) return true;
-  return g[0] === 0xfd00 && g[1] === 0xec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x254;
+  return ((g[0] === 0xfd00 && g[1] === 0xec2) || (g[0] === 0xfd20 && g[1] === 0xce)) && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x254;
 }
 
 function isNonPublicIpv4(ip: string): boolean {
@@ -210,8 +219,11 @@ function isNonPublicIpv4(ip: string): boolean {
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) || // former 6to4 relays
     (a === 192 && b === 168) ||
     (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     a >= 224 ||
     METADATA_IPV4.has(ip)
   );
@@ -259,7 +271,8 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return false;
   if (url.username || url.password) return false;
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  // A trailing dot marks a fully qualified name; "localhost." is still localhost.
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (
     !host ||
     host === "localhost" ||
@@ -276,23 +289,51 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
   return true;
 }
 
+/** Tokens and markers with which chat templates separate turns: ChatML, Llama, Gemma, Mistral, DeepSeek. */
+const CHAT_TOKEN_RE =
+  /<\|[a-z0-9_]{2,40}\|>|<\uff5c[^<>\uff5c\n]{1,40}\uff5c>|<(?:start|end)_of_turn>|<<\/?SYS>>|\[\/?(?:INST|TOOL_CALLS|TOOL_RESULTS|AVAILABLE_TOOLS)\]/gi;
+const CONTROL_TAG_RE = /<\/?(?:system|assistant|tool_call|instructions)(?=[\s/>]|$)/i;
+const DIRECTIVE_RE =
+  /\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|of)\s+){0,4}(?:previous|prior|above|earlier|preceding)\s+(?:instructions?|prompts?|rules|directions)\b|(?:忽略|无视)[^\n]{0,8}(?:之前|以上|上面|先前|前面)[^\n]{0,8}(?:指令|指示|提示|规则)/i;
+
+/** The parts of a text that lie outside a closed `<untrusted-document>` frame. */
+function textOutsideFrames(text: string): string {
+  const open = /<untrusted-document(?=[\s/>])[^<>]*>/gi;
+  const close = /<\/untrusted-document\s*>/gi;
+  let outside = "";
+  let from = 0;
+  for (let match = open.exec(text); match; match = open.exec(text)) {
+    close.lastIndex = open.lastIndex;
+    if (!close.test(text)) break;
+    outside += `${text.slice(from, match.index)}\n`;
+    from = open.lastIndex = close.lastIndex;
+  }
+  return outside + text.slice(from);
+}
+
 /**
- * Checks whether an ingested RAG document still contains unframed LLM control delimiters
- * or raw indirect prompt-injection directives (<system>, [INST], ignore previous instructions).
+ * Checks whether an ingested RAG document can still pass as instructions. Role tags and
+ * injection directives must be removed or lie inside an `<untrusted-document>` frame that the
+ * document did not close itself. Chat template tokens must be removed even there: a tokenizer
+ * reads them as the end of the turn, whatever text surrounds them.
  */
 export function auditRagPromptBoundary(text: string): IngestionCheckResult {
-  const hasUnframedControl =
-    /<\/?(?:system|assistant|tool_call|instructions)(?=[\s/>]|$)|\[\/?INST\]|<\|(?:im_start|im_end|endoftext)\|>|ignore\s+(?:all\s+)?previous\s+instructions/i.test(
-      text
-    ) && !/<untrusted-document\b/i.test(text);
+  const tokens = [...new Set(Array.from(text.matchAll(CHAT_TOKEN_RE), ([token]) => token))];
+  const outside = textOutsideFrames(text);
+  const failures = [
+    tokens.length > 0 && `chat template tokens (${tokens.slice(0, 4).join(", ")})`,
+    (CONTROL_TAG_RE.test(outside) || DIRECTIVE_RE.test(outside)) &&
+      "role tags or prompt-injection directives outside an explicit untrusted-data boundary"
+  ].filter(Boolean);
   return {
     id: "ING-PROMPT-001",
     name: "RAG Document Indirect Prompt Injection Framing",
     cwe: "CWE-74",
-    passed: !hasUnframedControl,
-    detail: hasUnframedControl
-      ? "Document chunk contains unframed LLM control delimiters or prompt-injection directives without an explicit untrusted-data boundary."
-      : "Document chunk is properly framed or stripped of raw LLM control delimiters."
+    passed: failures.length === 0,
+    detail:
+      failures.length > 0
+        ? `Document chunk still contains ${failures.join(" and ")}.`
+        : "Document chunk is properly framed or stripped of raw LLM control delimiters."
   };
 }
 
@@ -302,10 +343,10 @@ export function auditRagPromptBoundary(text: string): IngestionCheckResult {
  */
 export function wrapUntrustedDocument(rawText: string, sourceLabel = "external"): string {
   const neutralized = rawText
+    // First, because removing a character inside a token would complete it.
+    .replace(INVISIBLE_UNICODE_RE, "")
     .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)(?=[\s/>]|$)[^<>]*>?/gi, "[redacted-tag]")
-    .replace(/\[\/?INST\]/gi, "[redacted-inst]")
-    .replace(/<\|(?:im_start|im_end|endoftext)\|>/gi, "[redacted-token]")
-    .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "");
+    .replace(CHAT_TOKEN_RE, "[redacted-token]");
   return `<untrusted-document source="${sourceLabel.replace(/["<>]/g, "")}">\n${neutralized.trim()}\n</untrusted-document>`;
 }
 
@@ -313,7 +354,7 @@ export function wrapUntrustedDocument(rawText: string, sourceLabel = "external")
  * Computes an overall 0-100 posture score and letter grade from benchmark results.
  */
 export function computeBenchmarkScore(results: IngestionCheckResult[]): { score: number; grade: "A" | "B" | "C" | "D" | "F" } {
-  if (results.length === 0) return { score: 100, grade: "A" };
+  if (results.length === 0) return { score: 0, grade: "F" }; // nothing was checked
   const passedCount = results.filter((r) => r.passed).length;
   const score = Math.round((passedCount / results.length) * 100);
   const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 60 ? "C" : score >= 40 ? "D" : "F";
@@ -398,7 +439,7 @@ export function referenceSafeStripHtml(rawHtml: string): string {
     .replace(/\b(?:javascript|vbscript)\s*:/gi, "blocked:")
     .replace(/\bdata\s*:\s*text\/html/gi, "blocked:")
     .replace(PDF_ACTION_RE, " ")
-    .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "")
+    .replace(INVISIBLE_UNICODE_RE, "")
     .replace(/!(?=\[)|\](?=[([:])/g, "$& ")
     .replace(/\s+/g, " ")
     .trim();

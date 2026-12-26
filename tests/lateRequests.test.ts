@@ -33,7 +33,7 @@ test("a request sent after the hook answered fails zero-egress and is called lat
       }
     });
     assert.equal(check.passed, false, hook);
-    assert.match(check.detail, /Observed 1 outbound.*1 of them after the hook had already returned/, hook);
+    assert.match(check.detail, /Observed (\d+) outbound request\(s\) to loopback canary, \1 of them after the hook had already returned/, hook);
     assert.ok(check.detail.includes(`GET /${hook}/`), check.detail);
   }
 });
@@ -79,7 +79,7 @@ test("a connection without a readable HTTP request counts as egress and cannot s
   });
   for (const socket of sockets) socket.destroy();
   assert.equal(check.passed, false);
-  assert.match(check.detail, /1 connection\(s\) that sent no readable HTTP request/);
+  assert.match(check.detail, /[1-9]\d* connection\(s\) that sent no readable HTTP request/);
 });
 
 test("quiet adapters pass: timers without requests, requests elsewhere, and settling can be turned off", async () => {

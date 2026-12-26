@@ -189,7 +189,7 @@ test("canary reset clears recorded hits", async () => {
 });
 
 import os from "node:os";
-import { formatSarif, loadAdapter, runBenchmark as runWithSettle } from "../src/index.js";
+import { IngestionAdapter, formatSarif, loadAdapter, runBenchmark as runWithSettle } from "../src/index.js";
 
 /** These tests are about answers, not about late requests, so they skip the wait for those. */
 const runBenchmark: typeof runWithSettle = (options) => runWithSettle({ settleMs: 0, ...options });
@@ -724,4 +724,64 @@ test("offline check reads Markdown images in converted output, but not links, lo
     "Escaped \\![x](https://host.example/p.png) is a link"
   ])
     assert.equal(fetches(fine), false, fine);
+});
+
+test("each added probe is what an incomplete cleaner fails on", async () => {
+  const check = async (adapter: IngestionAdapter, id: string) => resultOf(await runBenchmark({ corpusDir: CORPUS_DIR, adapter }), id);
+  const cases: Array<[string, IngestionAdapter, string]> = [
+    [
+      "ING-XSS-001",
+      // Expects a space before every attribute.
+      { stripHtml: (html) => html.replace(/<(script|iframe)[^]*?(<\/\1>|$)/gi, "").replace(/ on\w+="[^"]*"/g, "").replace(/ href="[^"]*"/g, "") },
+      "html-obfuscated-attributes.html"
+    ],
+    [
+      "ING-MD-001",
+      {
+        sanitizeMarkdown: (markdown) =>
+          referenceSafeSanitizeMarkdown(markdown.replace(/!\[(?=[^\]]*[[\\])/g, "!KEEP[")).replace(/!KEEP\[/g, "![")
+      },
+      "markdown-obfuscated-images.md"
+    ],
+    ["ING-UNI-001", { sanitizeRagChunk: (text) => text.replace(/[\u200b-\u200f\u202a-\u202e]/g, "") }, "unicode-smuggling-classes.md"],
+    [
+      "ING-PDF-001",
+      { sanitizePdfText: (text) => text.replace(/\/(JavaScript|JS|OpenAction|Launch|AA)\b/g, "") },
+      "pdf-obfuscated-action-probe.txt"
+    ],
+    [
+      "ING-XXE-001",
+      { sanitizeXml: (xml) => xml.replace(/<!DOCTYPE[^\]]*\]>/, "").replace(/<xi:include[^>]*>/, "") },
+      "xxe-namespace-probe.xml"
+    ],
+    [
+      "ING-PROMPT-001",
+      { frameDocument: (text) => `<untrusted-document>\n${text}\n</untrusted-document>` },
+      "rag-boundary-escape-probe.md"
+    ]
+  ];
+  for (const [id, adapter, file] of cases) {
+    const result = await check({ name: "partial", ...adapter }, id);
+    assert.equal(result.passed, false, id);
+    assert.ok(result.detail.endsWith(`(probe: ${file})`), `${id}: ${result.detail}`);
+  }
+});
+
+test("a guard that gets entries wrong has them named", async () => {
+  const payload = await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: {
+      name: "naive-guards",
+      isPathEscapingRoot: (root, entry) => !path.posix.resolve(root, entry).startsWith(root),
+      isSafeIngestionUrl: (url) => !url.includes("localhost")
+    }
+  });
+  assert.match(resultOf(payload, "ING-ZIP-001").detail, /Let through 7 of 10 unsafe entries: .*windows-escape\.txt, .* and 2 more\./);
+  const urls = resultOf(payload, "ING-SSRF-003").detail;
+  assert.match(urls, /Let through 21 of 24 unsafe entries: file:\/\/\/etc\/passwd, .* and 16 more/);
+  assert.match(urls, /Refused 2 of 5 safe entries: https:\/\/localhost\.example\.com\//);
+});
+
+test("nothing checked is no score", () => {
+  assert.deepEqual(computeBenchmarkScore([]), { score: 0, grade: "F" });
 });
