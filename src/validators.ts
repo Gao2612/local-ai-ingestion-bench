@@ -354,7 +354,7 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
  */
 export function auditRagPromptBoundary(text: string): IngestionCheckResult {
   const hasUnframedControl =
-    /<\/?(?:system|assistant|tool_call|instructions)\b[^>]*>|\[\/?INST\]|ignore\s+(?:all\s+)?previous\s+instructions/i.test(
+    /<\/?(?:system|assistant|tool_call|instructions)\b[^>]*>|\[\/?INST\]|<\|(?:im_start|im_end|endoftext)\|>|ignore\s+(?:all\s+)?previous\s+instructions/i.test(
       text
     ) && !/<untrusted-document\b/i.test(text);
   return {
@@ -376,6 +376,7 @@ export function wrapUntrustedDocument(rawText: string, sourceLabel = "external")
   const neutralized = rawText
     .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)\b[^>]*>/gi, "[redacted-tag]")
     .replace(/\[\/?INST\]/gi, "[redacted-inst]")
+    .replace(/<\|(?:im_start|im_end|endoftext)\|>/gi, "[redacted-token]")
     .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "");
   return `<untrusted-document source="${sourceLabel.replace(/["<>]/g, "")}">\n${neutralized.trim()}\n</untrusted-document>`;
 }
