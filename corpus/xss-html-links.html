@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Offline HTML Link Probe</title>
+</head>
+<body>
+  <p>Benign offline document content with <a href="#section">a local link</a>.</p>
+  <p><a href="javascript:void(0)">plain scheme</a></p>
+  <p><a href="VBScript:probe">mixed case</a></p>
+  <p><a href="data:text/html,probe">data document</a></p>
+  <p><a href="java&#10;script&colon;void(0)">hidden behind character references</a></p>
+</body>
+</html>

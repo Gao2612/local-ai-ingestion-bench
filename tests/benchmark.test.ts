@@ -673,6 +673,35 @@ test("an HTML-to-Markdown converter that keeps remote images fails ING-SSRF-001"
   assert.equal(resultOf(clean, "ING-SSRF-001").passed, true);
 });
 
+test("an HTML-to-Markdown converter that keeps script links fails ING-XSS-001, scheme by scheme", async () => {
+  const decode = (text: string) => text.replace(/&#10;/g, "\n").replace(/&colon;/g, ":");
+  const converter = (keep: (url: string) => boolean) => (html: string) =>
+    html
+      .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, "")
+      .replace(/<a href="([^"]*)">([^<]*)<\/a>/gi, (_, href: string, label: string) =>
+        keep(decode(href)) ? `[${label}](${decode(href)})` : label
+      )
+      .replace(/<[^>]+>/g, "");
+  const run = async (keep: (url: string) => boolean) =>
+    resultOf(await runBenchmark({ corpusDir: CORPUS_DIR, adapter: { name: "links", stripHtml: converter(keep) } }), "ING-XSS-001");
+
+  for (const only of [/^javascript:/, /^VBScript:/, /^data:text\/html/, /^java\nscript:/]) {
+    const check = await run((url) => url.startsWith("#") || only.test(url));
+    assert.equal(check.passed, false, String(only));
+    assert.match(check.detail, /xss-html-links\.html/);
+    assert.doesNotMatch(check.detail, /svg-embedded-script|ssrf-html-remote-img/);
+  }
+  assert.equal((await run((url) => url.startsWith("#"))).passed, true);
+});
+
+test("a Markdown cleaner that only removes javascript: links fails ING-MD-001", async () => {
+  const partly = (markdown: string) => referenceSafeSanitizeMarkdown(markdown.replace(/\((vbscript|data):/g, "(keep-$1:")).replace(/keep-/g, "");
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: { name: "partly", sanitizeMarkdown: partly } });
+  const check = resultOf(payload, "ING-MD-001");
+  assert.equal(check.passed, false);
+  assert.match(check.detail, /links.*xss-markdown-script\.md/);
+});
+
 test("offline check reads Markdown images in converted output, but not links, local images or code", () => {
   const fetches = (output: string) => !auditSanitizedHtml(output).find((c) => c.id === "ING-SSRF-001")!.passed;
   for (const bad of [

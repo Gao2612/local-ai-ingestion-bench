@@ -237,7 +237,7 @@ export async function runBenchmark(options?: {
       fs.readFileSync(path.join(corpusDir, "ssrf-url-targets.json"), "utf8")
     ) as { blockedUrls: string[]; allowedPublicUrls: string[] };
 
-    const htmlAudits = (await runProbes("stripHtml", ["ssrf-html-remote-img.html", "svg-embedded-script.svg"])).map(
+    const htmlAudits = (await runProbes("stripHtml", ["ssrf-html-remote-img.html", "svg-embedded-script.svg", "xss-html-links.html"])).map(
       ({ file, output }) => ({ file, checks: auditSanitizedHtml(output) })
     );
     const htmlChecks = htmlAudits[0].checks.map((_, i) =>
