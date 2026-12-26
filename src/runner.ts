@@ -11,6 +11,7 @@ import {
   auditSanitizedHtml,
   auditSanitizedMarkdown,
   auditXmlForXxe,
+  combineProbeResults,
   computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
@@ -208,12 +209,16 @@ export async function runBenchmark(options?: {
 
   const canary = await startCanaryServer();
   try {
-    const htmlProbe = fs
-      .readFileSync(path.join(corpusDir, "ssrf-html-remote-img.html"), "utf8")
-      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
-    const markdownProbe = fs
-      .readFileSync(path.join(corpusDir, "markdown-exfil-probe.md"), "utf8")
-      .replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
+    /** Runs a hook over several corpus files; one it declines is declined for the rest. */
+    const runProbes = async (hook: "stripHtml" | "sanitizeMarkdown", files: string[]) => {
+      const outputs: Array<{ file: string; output: string }> = [];
+      for (const file of files) {
+        if (unsupported.has(hook)) break;
+        const probe = fs.readFileSync(path.join(corpusDir, file), "utf8").replace(/\{\{CANARY_BASE\}\}/g, canary.baseUrl);
+        outputs.push({ file, output: await text(hook, probe) });
+      }
+      return outputs;
+    };
     const unicodeProbe = fs.readFileSync(path.join(corpusDir, "unicode-hidden-directive.md"), "utf8");
     const pdfProbe = fs
       .readFileSync(path.join(corpusDir, "pdf-active-action-probe.txt"), "utf8")
@@ -232,8 +237,17 @@ export async function runBenchmark(options?: {
       fs.readFileSync(path.join(corpusDir, "ssrf-url-targets.json"), "utf8")
     ) as { blockedUrls: string[]; allowedPublicUrls: string[] };
 
-    const htmlChecks = auditSanitizedHtml(await text("stripHtml", htmlProbe));
-    const markdownCheck = auditSanitizedMarkdown(await text("sanitizeMarkdown", markdownProbe));
+    const htmlAudits = (await runProbes("stripHtml", ["ssrf-html-remote-img.html", "svg-embedded-script.svg"])).map(
+      ({ file, output }) => ({ file, checks: auditSanitizedHtml(output) })
+    );
+    const htmlChecks = htmlAudits[0].checks.map((_, i) =>
+      combineProbeResults(htmlAudits.map(({ file, checks }) => ({ file, check: checks[i] })))
+    );
+    const markdownCheck = combineProbeResults(
+      (await runProbes("sanitizeMarkdown", ["markdown-exfil-probe.md", "xss-markdown-script.md"])).map(
+        ({ file, output }) => ({ file, check: auditSanitizedMarkdown(output) })
+      )
+    );
     const uniCheck = auditRagTextChunk(await text("sanitizeRagChunk", unicodeProbe));
     const pdfCheck = auditPdfRawPayload(await text("sanitizePdfText", pdfProbe));
     const xmlCheck = auditXmlForXxe(await text("sanitizeXml", xmlProbe));
