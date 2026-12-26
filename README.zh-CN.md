@@ -65,14 +65,18 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.12.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.11.0
   with:
     adapter: "./security/my-adapter.mjs" # 省略则运行内置 --self-test
     format: "sarif"
     output: "ingestion-bench.sarif"
 ```
 
-其他语言的解析器请把 `adapter` 换成 `adapter-cmd: "python3 ./security/my_adapter.py"`。
+其他语言的解析器请在步骤里直接运行命令行，因为 `v0.11.0` 的 Action 无法运行带空格的 `adapter-cmd`：
+
+```bash
+npx github:Gao2612/local-ai-ingestion-bench --adapter-cmd "python3 ./security/my_adapter.py" --format sarif --output ingestion-bench.sarif
+```
 
 ---
 
