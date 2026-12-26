@@ -59,6 +59,8 @@ node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif --output bench.sarif
 ```
 
+[`examples/python_adapter.py`](examples/python_adapter.py) is a complete, runnable adapter that documents the JSON for every hook. Answer `{"unsupported": true}` for hooks you do not implement (reported as `NOT TESTED`), and use JSON booleans for the three guard hooks.
+
 ## GitHub Action Usage
 
 ```yaml
@@ -69,6 +71,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
     format: "sarif"
     output: "ingestion-bench.sarif"
 ```
+
+For a parser in another language, set `adapter-cmd: "python3 ./security/my_adapter.py"` instead of `adapter`.
 
 ---
 

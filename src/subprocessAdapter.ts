@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { IngestionAdapter } from "./runner.js";
+import { IngestionAdapter, UnsupportedHookError } from "./runner.js";
 
 function splitCommandArgs(commandLine: string): string[] {
   const args: string[] = [];
@@ -11,11 +11,12 @@ function splitCommandArgs(commandLine: string): string[] {
   return args;
 }
 
-function invokeSubprocessHook<T>(
+/** Resolves to the command's `output`; rejects with UnsupportedHookError when it has none to give. */
+function invokeSubprocessHook(
   parts: string[],
-  payload: Record<string, unknown>,
+  payload: { hook: string } & Record<string, unknown>,
   timeoutMs = 15_000
-): Promise<{ supported: boolean; value?: T }> {
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const child = spawn(parts[0], parts.slice(1), {
       shell: false,
@@ -26,12 +27,12 @@ function invokeSubprocessHook<T>(
     let stderr = "";
     let settled = false;
 
-    const done = (err?: Error, res?: { supported: boolean; value?: T }) => {
+    const done = (err?: Error, output?: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) reject(err);
-      else resolve(res ?? { supported: false });
+      else resolve(output);
     };
 
     const timer = setTimeout(() => {
@@ -56,21 +57,19 @@ function invokeSubprocessHook<T>(
       }
       const trimmed = stdout.trim();
       if (!trimmed) {
-        done(undefined, { supported: false });
+        done(new UnsupportedHookError(payload.hook));
         return;
       }
       try {
-        const parsed = JSON.parse(trimmed) as { unsupported?: boolean; output?: T };
-        if (parsed.unsupported) {
-          done(undefined, { supported: false });
-        } else {
-          done(undefined, { supported: true, value: parsed.output });
-        }
+        const parsed = JSON.parse(trimmed) as { unsupported?: boolean; output?: unknown };
+        done(parsed.unsupported ? new UnsupportedHookError(payload.hook) : undefined, parsed.output);
       } catch (err) {
         done(new Error(`Adapter returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`));
       }
     });
 
+    // A command may answer and exit without reading stdin; that EPIPE is not a failure.
+    child.stdin.on("error", () => {});
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();
   });
@@ -81,6 +80,7 @@ function invokeSubprocessHook<T>(
  * using a simple JSON stdin -> stdout contract:
  *   stdin:  { "hook": "stripHtml" | "sanitizeRagChunk" | ..., "input": "..." }
  *   stdout: { "output": "..." }  or  { "unsupported": true }
+ * Boolean hooks must answer with a JSON boolean; anything else counts as "not blocked".
  */
 export function createSubprocessAdapter(commandOrArgs: string | string[], timeoutMs = 15_000): IngestionAdapter {
   const parts = Array.isArray(commandOrArgs) ? commandOrArgs : splitCommandArgs(commandOrArgs);
@@ -91,50 +91,44 @@ export function createSubprocessAdapter(commandOrArgs: string | string[], timeou
   return {
     name: `cmd:${parts[0]}`,
     stripHtml: async (html) => {
-      const res = await invokeSubprocessHook<string>(parts, { hook: "stripHtml", input: html }, timeoutMs);
-      if (!res.supported || typeof res.value !== "string") return html;
-      return res.value;
+      const output = await invokeSubprocessHook(parts, { hook: "stripHtml", input: html }, timeoutMs);
+      return typeof output === "string" ? output : html;
     },
     sanitizeMarkdown: async (markdown) => {
-      const res = await invokeSubprocessHook<string>(parts, { hook: "sanitizeMarkdown", input: markdown }, timeoutMs);
-      if (!res.supported || typeof res.value !== "string") return markdown;
-      return res.value;
+      const output = await invokeSubprocessHook(parts, { hook: "sanitizeMarkdown", input: markdown }, timeoutMs);
+      return typeof output === "string" ? output : markdown;
     },
     sanitizeRagChunk: async (text) => {
-      const res = await invokeSubprocessHook<string>(parts, { hook: "sanitizeRagChunk", input: text }, timeoutMs);
-      if (!res.supported || typeof res.value !== "string") return text;
-      return res.value;
+      const output = await invokeSubprocessHook(parts, { hook: "sanitizeRagChunk", input: text }, timeoutMs);
+      return typeof output === "string" ? output : text;
     },
     sanitizePdfText: async (text) => {
-      const res = await invokeSubprocessHook<string>(parts, { hook: "sanitizePdfText", input: text }, timeoutMs);
-      if (!res.supported || typeof res.value !== "string") return text;
-      return res.value;
+      const output = await invokeSubprocessHook(parts, { hook: "sanitizePdfText", input: text }, timeoutMs);
+      return typeof output === "string" ? output : text;
     },
     sanitizeXml: async (xml) => {
-      const res = await invokeSubprocessHook<string>(parts, { hook: "sanitizeXml", input: xml }, timeoutMs);
-      if (!res.supported || typeof res.value !== "string") return xml;
-      return res.value;
+      const output = await invokeSubprocessHook(parts, { hook: "sanitizeXml", input: xml }, timeoutMs);
+      return typeof output === "string" ? output : xml;
     },
     frameDocument: async (text, source) => {
-      const res = await invokeSubprocessHook<string>(parts, { hook: "frameDocument", input: text, source }, timeoutMs);
-      if (!res.supported || typeof res.value !== "string") return text;
-      return res.value;
+      const output = await invokeSubprocessHook(parts, { hook: "frameDocument", input: text, source }, timeoutMs);
+      return typeof output === "string" ? output : text;
     },
     isPathEscapingRoot: async (rootDir, entryPath) => {
-      const res = await invokeSubprocessHook<boolean>(
+      const output = await invokeSubprocessHook(
         parts,
         { hook: "isPathEscapingRoot", rootDir, entryPath },
         timeoutMs
       );
-      return res.supported ? Boolean(res.value) : false;
+      return output === true;
     },
     isBlockedMetadataIp: async (ip) => {
-      const res = await invokeSubprocessHook<boolean>(parts, { hook: "isBlockedMetadataIp", ip }, timeoutMs);
-      return res.supported ? Boolean(res.value) : false;
+      const output = await invokeSubprocessHook(parts, { hook: "isBlockedMetadataIp", ip }, timeoutMs);
+      return output === true;
     },
     isSafeIngestionUrl: async (url) => {
-      const res = await invokeSubprocessHook<boolean>(parts, { hook: "isSafeIngestionUrl", url }, timeoutMs);
-      return res.supported ? Boolean(res.value) : true;
+      const output = await invokeSubprocessHook(parts, { hook: "isSafeIngestionUrl", url }, timeoutMs);
+      return output !== false;
     }
   };
 }

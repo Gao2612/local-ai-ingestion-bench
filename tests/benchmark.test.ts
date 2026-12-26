@@ -246,7 +246,7 @@ test("loadAdapter dynamically imports an external .mjs parser module", async () 
   }
 });
 
-import { createSubprocessAdapter } from "../src/index.js";
+import { UnsupportedHookError, createSubprocessAdapter } from "../src/index.js";
 
 test("createSubprocessAdapter benchmarks external cross-language CLI via JSON stdin/stdout", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-subproc-"));
@@ -274,8 +274,11 @@ process.stdin.on("end", () => {
     const ssrf = payload.results.find((r) => r.id === "ING-SSRF-001");
     assert.equal(xss?.passed, true);
     assert.equal(ssrf?.passed, true);
-    // Unsupported hooks fall back safely to failing raw checks on security gates
+    // Hooks the command calls unsupported are not tested, same as a partial ESM adapter
     assert.equal(payload.passed, false);
+    assert.equal(payload.score, 27);
+    assert.equal(payload.untestedChecks, 8);
+    assert.deepEqual(payload.results.filter((r) => !r.passed && r.tested !== false), []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -472,4 +475,82 @@ test("zero-egress is not claimed when no hook ever saw a canary URL", async () =
   const canary = payload.results.find((r) => r.id === "ING-CANARY-001");
   assert.equal(canary?.passed, false);
   assert.equal(canary?.tested, false);
+});
+
+import { spawnSync } from "node:child_process";
+
+const REPO_ROOT = process.cwd();
+const python = ["python3", "python"].find((bin) => spawnSync(bin, ["--version"]).status === 0);
+
+test("the documented Python example implements every hook and passes", { skip: !python && "Python not installed" }, async () => {
+  const adapter = createSubprocessAdapter([python!, path.join(REPO_ROOT, "examples", "python_adapter.py")]);
+  const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter });
+  assert.deepEqual(payload.results.filter((r) => !r.passed), []);
+  assert.equal(payload.score, 100);
+});
+
+test("a command that implements nothing scores 0, and non-boolean guard answers do not count as blocked", async () => {
+  const none = createSubprocessAdapter([process.execPath, "-e", 'process.stdout.write(JSON.stringify({ unsupported: true }))']);
+  const nothing = await runBenchmark({ corpusDir: CORPUS_DIR, adapter: none });
+  assert.equal(nothing.score, 0);
+  assert.equal(nothing.untestedChecks, nothing.totalChecks);
+
+  const stringly = createSubprocessAdapter([process.execPath, "-e", 'process.stdout.write(JSON.stringify({ output: "false" }))']);
+  assert.equal(await stringly.isBlockedMetadataIp!("169.254.169.254"), false);
+  assert.equal(await stringly.isPathEscapingRoot!("/root", "../x"), false);
+  assert.equal(await stringly.isSafeIngestionUrl!("http://localhost/"), true);
+});
+
+test("a request that reaches the canary fails zero-egress even if the hook then says unsupported", async () => {
+  const payload = await runBenchmark({
+    corpusDir: CORPUS_DIR,
+    adapter: {
+      name: "leaks-then-declines",
+      stripHtml: async (raw) => {
+        await fetch(/src="(http[^"]+)"/.exec(raw)![1]);
+        throw new UnsupportedHookError("stripHtml");
+      }
+    }
+  });
+  const canary = payload.results.find((r) => r.id === "ING-CANARY-001");
+  assert.equal(canary?.passed, false);
+  assert.notEqual(canary?.tested, false);
+});
+
+test("action.yml hands inputs to the CLI as single, unevaluated arguments", { skip: process.platform === "win32" }, () => {
+  // Inputs interpolated into a run block are parsed as shell code.
+  const steps = fs.readFileSync(path.join(REPO_ROOT, "action.yml"), "utf8").split(/^    - name:/m).slice(1);
+  const runBlocks = steps.flatMap((step) => step.split(/^      run:/m).slice(1));
+  assert.ok(runBlocks.length > 0);
+  assert.ok(runBlocks.every((block) => !block.includes("${{ inputs.")));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bench action "));
+  try {
+    // Real script next to a stub CLI that prints the arguments it received.
+    fs.mkdirSync(path.join(tmpDir, "scripts"));
+    fs.mkdirSync(path.join(tmpDir, "dist"));
+    fs.copyFileSync(path.join(REPO_ROOT, "scripts", "run-action.sh"), path.join(tmpDir, "scripts", "run-action.sh"));
+    fs.writeFileSync(path.join(tmpDir, "dist", "cli.js"), "console.log(JSON.stringify(process.argv.slice(2)));\n");
+    const run = (env: Record<string, string>) => {
+      const res = spawnSync("bash", [path.join(tmpDir, "scripts", "run-action.sh")], {
+        encoding: "utf8",
+        cwd: tmpDir,
+        env: { PATH: process.env.PATH, ...env }
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return JSON.parse(res.stdout) as string[];
+    };
+
+    const cmd = 'python3 "./my adapters/parser.py" $(touch pwned) `touch pwned`; touch pwned';
+    assert.deepEqual(run({ BENCH_ADAPTER_CMD: cmd, BENCH_FORMAT: "sarif", BENCH_OUTPUT: "out dir/b.sarif" }), [
+      "--adapter-cmd", cmd, "--format", "sarif", "--output", "out dir/b.sarif"
+    ]);
+    assert.equal(fs.existsSync(path.join(tmpDir, "pwned")), false);
+    assert.deepEqual(run({ BENCH_ADAPTER: "./my adapter.mjs", BENCH_ADAPTER_CMD: "ignored" }), [
+      "--adapter", "./my adapter.mjs", "--format", "console"
+    ]);
+    assert.deepEqual(run({}), ["--self-test", "--format", "console"]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

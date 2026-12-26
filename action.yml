@@ -41,15 +41,9 @@ runs:
 
     - name: Run ingestion benchmark
       shell: bash
-      run: |
-        ARGS="--self-test"
-        if [ -n "${{ inputs.adapter }}" ]; then
-          ARGS="--adapter ${{ inputs.adapter }}"
-        elif [ -n "${{ inputs.adapter-cmd }}" ]; then
-          ARGS="--adapter-cmd \"${{ inputs.adapter-cmd }}\""
-        fi
-        OUT_ARG=""
-        if [ -n "${{ inputs.output }}" ]; then
-          OUT_ARG="--output ${{ inputs.output }}"
-        fi
-        node "${{ github.action_path }}/dist/cli.js" $ARGS --format "${{ inputs.format }}" $OUT_ARG
+      env:
+        BENCH_ADAPTER: ${{ inputs.adapter }}
+        BENCH_ADAPTER_CMD: ${{ inputs.adapter-cmd }}
+        BENCH_FORMAT: ${{ inputs.format }}
+        BENCH_OUTPUT: ${{ inputs.output }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run-action.sh"

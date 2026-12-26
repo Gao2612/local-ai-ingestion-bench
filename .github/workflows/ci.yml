@@ -28,3 +28,11 @@ jobs:
           test -f /tmp/corpus-out/benign-zip-slip.zip
           test -f /tmp/corpus-out/benign-active-action.pdf
           test -f /tmp/corpus-out/benign-rag-probe.docx
+      - name: Run this action with a cross-language adapter command
+        uses: ./
+        with:
+          adapter-cmd: "python3 './examples/python_adapter.py'"
+          format: "sarif"
+          output: "action result/bench.sarif"
+      - name: Check the action wrote a clean report
+        run: node -e 'const r = JSON.parse(require("fs").readFileSync("action result/bench.sarif")).runs[0]; if (r.results.length) process.exit(1)'

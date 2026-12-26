@@ -59,6 +59,8 @@ node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif --output bench.sarif
 ```
 
+[`examples/python_adapter.py`](examples/python_adapter.py) 是一份可以直接运行的完整适配器，写明了每个钩子收发的 JSON。没有实现的钩子请回答 `{"unsupported": true}`（会标为 `NOT TESTED`）；三个守卫类钩子必须返回 JSON 布尔值。
+
 ## GitHub Action 快速接入
 
 ```yaml
@@ -69,6 +71,8 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
     format: "sarif"
     output: "ingestion-bench.sarif"
 ```
+
+其他语言的解析器请把 `adapter` 换成 `adapter-cmd: "python3 ./security/my_adapter.py"`。
 
 ---
 
