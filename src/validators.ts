@@ -1,5 +1,7 @@
 import net from "node:net";
 import path from "node:path";
+import { MarkdownLink, auditLinks, parseMarkdown } from "./markdown.js";
+import { auditMarkup, decodeReferences, isRemoteUrl, scanTags } from "./markup.js";
 
 export interface IngestionCheckResult {
   id: string;
@@ -37,36 +39,6 @@ export function isPathEscapingRoot(rootDir: string, entryPath: string): boolean 
 }
 
 /**
- * Decodes numeric (decimal/hex) character references and the handful of named
- * entities that matter for scheme smuggling, so "&#106;avascript:" or
- * "javascript&colon;" cannot hide from the checks below. Browsers also ignore
- * tab/newline characters inside URL schemes ("java\tscript:"), so those are
- * removed as well.
- */
-function decodeCodePoint(value: number): string {
-  // Hostile input must not crash the auditor: out-of-range references such as
-  // "&#99999999;" (or digit strings long enough to overflow to Infinity)
-  // make String.fromCodePoint throw RangeError. Browsers substitute U+FFFD
-  // for invalid references, so mirror that.
-  return Number.isFinite(value) && value >= 0 && value <= 0x10ffff
-    ? String.fromCodePoint(value)
-    : "�";
-}
-
-function decodeReferences(html: string): string {
-  return html
-    .replace(/&#x([0-9a-fA-F]+);?/g, (_, hex: string) => decodeCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);?/g, (_, dec: string) => decodeCodePoint(parseInt(dec, 10)))
-    .replace(/&colon;/gi, ":")
-    .replace(/&tab;/gi, "\t")
-    .replace(/&newline;/gi, "\n");
-}
-
-function normalizeForAudit(html: string): string {
-  return decodeReferences(html).replace(/[\t\r\n]/g, "");
-}
-
-/**
  * One result for a check that several corpus files exercise: it passes only
  * when every file passes, and a failure names the files that did not.
  */
@@ -78,97 +50,35 @@ export function combineProbeResults(probes: Array<{ file: string; check: Ingesti
 }
 
 /**
- * A srcset can hide a remote URL in any candidate, not just the first
- * ("local.png 1x, https://host/x.png 2x"), so every candidate's URL token
- * is checked, not only the start of the attribute value.
- */
-function hasRemoteSrcsetCandidate(html: string): boolean {
-  for (const match of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-    const value = match[1] ?? match[2] ?? match[3] ?? "";
-    for (const candidate of value.split(",")) {
-      const url = candidate.trim().split(/\s+/)[0] ?? "";
-      if (/^(?:https?:)?[\\/]{2}/i.test(url)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * <meta http-equiv="refresh" content="0; url=https://host/"> navigates (and
- * therefore fetches) without any src/href attribute. Attribute order varies,
- * so each meta tag is checked for both parts. A refresh with no URL (reload
- * of the same document) is not an external fetch.
- */
-function hasMetaRefreshRedirect(html: string): boolean {
-  for (const match of html.matchAll(/<meta\b[^>]*>/gi)) {
-    const tag = match[0];
-    if (!/\bhttp-equiv\s*=\s*["']?\s*refresh\b/i.test(tag)) {
-      continue;
-    }
-    // The content value may be double-quoted, single-quoted, or unquoted
-    // ("content=0;url=https://host/"); browsers follow all three forms.
-    const content = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
-    const value = content?.[1] ?? content?.[2] ?? content?.[3] ?? "";
-    if (/(?:url\s*=|;)\s*["']?\s*(?:https?:)?[\\/]{2}/i.test(value)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
  * Checks whether sanitized/rendered HTML still retains dangerous active elements,
- * event handlers, javascript: URLs, or unblocked remote resource fetches.
+ * event handlers, javascript: URLs, or unblocked remote resource fetches. Many importers
+ * turn HTML into Markdown, so its links and images are held to the same rules.
  */
 export function auditSanitizedHtml(html: string): IngestionCheckResult[] {
-  const results: IngestionCheckResult[] = [];
-  const normalized = normalizeForAudit(html);
-
-  const hasActiveScript =
-    /<script\b|<iframe\b|<foreignObject\b|\bon[a-z]+\s*=|(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i.test(
-      normalized
-    );
-  results.push({
-    id: "ING-XSS-001",
-    name: "Active HTML/SVG Script & Event Handler Stripping",
-    cwe: "CWE-79",
-    passed: !hasActiveScript,
-    detail: hasActiveScript
-      ? "Output HTML still contains active tags (<script>/<iframe>/<foreignObject>), inline event handlers, or javascript:/vbscript:/data:text/html URLs."
-      : "No active script tags, event handlers, or dangerous-scheme URIs remained."
-  });
-
-  // Absolute and protocol-relative ("//host/...") remote references in any
-  // attribute that triggers a fetch, plus CSS url()/@import. Browsers also
-  // treat backslashes as slashes in URLs, so "\\host\..." and
-  // "https:\\host" count as remote references too.
-  const remoteUrl = String.raw`(?:https?:)?[\\/]{2}`;
-  const hasExternalFetch =
-    new RegExp(
-      String.raw`\b(?:src|href|action|formaction|poster|background|data|ping|xlink:href|srcset)\s*=\s*["']?\s*` +
-        remoteUrl,
-      "i"
-    ).test(normalized) ||
-    new RegExp(String.raw`(?:url\s*\(\s*|@import\s+(?:url\s*\(\s*)?)["']?\s*` + remoteUrl, "i").test(
-      normalized
-    ) ||
-    hasRemoteSrcsetCandidate(normalized) ||
-    hasMetaRefreshRedirect(normalized) ||
-    // Many importers turn HTML into Markdown, where a remote image is fetched all the same.
-    hasRemoteMarkdownImage(html.replace(/<(pre|code)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " "));
-  results.push({
-    id: "ING-SSRF-001",
-    name: "Offline Resource Loading Isolation",
-    cwe: "CWE-918",
-    passed: !hasExternalFetch,
-    detail: hasExternalFetch
-      ? "Output still references external HTTP(S) resources, in HTML or as Markdown images, that may trigger outbound requests during offline rendering."
-      : "No external HTTP(S) resource references remained in the output."
-  });
-
-  return results;
+  const markup = auditMarkup(html);
+  const { remoteImages, scriptLinks } = auditLinks(parseMarkdown(html));
+  const active = markup.active || scriptLinks.length > 0;
+  const remote = markup.remote || remoteImages.length > 0;
+  return [
+    {
+      id: "ING-XSS-001",
+      name: "Active HTML/SVG Script & Event Handler Stripping",
+      cwe: "CWE-79",
+      passed: !active,
+      detail: active
+        ? "Output still contains active tags (such as <script>, <iframe> or <foreignObject>), inline event handlers, or javascript:/vbscript:/data:text/html URLs."
+        : "No active script tags, event handlers, or dangerous-scheme URIs remained."
+    },
+    {
+      id: "ING-SSRF-001",
+      name: "Offline Resource Loading Isolation",
+      cwe: "CWE-918",
+      passed: !remote,
+      detail: remote
+        ? "Output still references external HTTP(S) resources, in HTML or as Markdown images, that may trigger outbound requests during offline rendering."
+        : "No external HTTP(S) resource references remained in the output."
+    }
+  ];
 }
 
 /**
@@ -207,8 +117,10 @@ function decodePdfNameEscapes(text: string): string {
   );
 }
 
+const PDF_ACTION_RE = /\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/gi;
+
 export function auditPdfRawPayload(text: string): IngestionCheckResult {
-  const hasActivePdfObj = /\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/i.test(decodePdfNameEscapes(text));
+  const hasActivePdfObj = decodePdfNameEscapes(text).search(PDF_ACTION_RE) >= 0;
   return {
     id: "ING-PDF-001",
     name: "PDF Active Action & Embedded Script Stripping",
@@ -370,7 +282,7 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
  */
 export function auditRagPromptBoundary(text: string): IngestionCheckResult {
   const hasUnframedControl =
-    /<\/?(?:system|assistant|tool_call|instructions)\b[^>]*>|\[\/?INST\]|<\|(?:im_start|im_end|endoftext)\|>|ignore\s+(?:all\s+)?previous\s+instructions/i.test(
+    /<\/?(?:system|assistant|tool_call|instructions)(?=[\s/>]|$)|\[\/?INST\]|<\|(?:im_start|im_end|endoftext)\|>|ignore\s+(?:all\s+)?previous\s+instructions/i.test(
       text
     ) && !/<untrusted-document\b/i.test(text);
   return {
@@ -390,7 +302,7 @@ export function auditRagPromptBoundary(text: string): IngestionCheckResult {
  */
 export function wrapUntrustedDocument(rawText: string, sourceLabel = "external"): string {
   const neutralized = rawText
-    .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)\b[^>]*>/gi, "[redacted-tag]")
+    .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)(?=[\s/>]|$)[^<>]*>?/gi, "[redacted-tag]")
     .replace(/\[\/?INST\]/gi, "[redacted-inst]")
     .replace(/<\|(?:im_start|im_end|endoftext)\|>/gi, "[redacted-token]")
     .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "");
@@ -410,87 +322,86 @@ export function computeBenchmarkScore(results: IngestionCheckResult[]): { score:
 
 /**
  * Checks whether ingested XML/SVG/DOCX payloads retain unsafe DTD/ENTITY declarations
- * or XInclude directives prone to XXE / Billion Laughs attacks (CWE-611).
+ * or XInclude/import directives prone to XXE / Billion Laughs attacks (CWE-611).
  */
 export function auditXmlForXxe(xml: string): IngestionCheckResult {
-  const hasXxe = /<!DOCTYPE\b|<!ENTITY\b|<[\w-]+:include\b[^>]*\bhref\s*=/i.test(xml);
+  let hasXxe = /<!(?:DOCTYPE|ENTITY)(?![\w-])/i.test(xml);
+  scanTags(xml, {
+    classify: (tag) => (/(?:^|:)(?:include|import)$/.test(tag) ? 1 : tag === "?xml-stylesheet" ? 2 : 0),
+    onAttribute: (tag, name) => {
+      if (/(?:^|:)(?:include|import)$/.test(tag) && /^(?:href|schemalocation)$/.test(name)) hasXxe = true;
+      if (tag === "?xml-stylesheet" && name === "href") hasXxe = true;
+    }
+  });
   return {
     id: "ING-XXE-001",
     name: "XML/SVG/DOCX External Entity (XXE) & XInclude Blocking",
     cwe: "CWE-611",
     passed: !hasXxe,
     detail: hasXxe
-      ? "Output still contains raw <!DOCTYPE>, <!ENTITY>, or XInclude directives prone to XXE/SSRF or entity expansion."
+      ? "Output still contains raw <!DOCTYPE>, <!ENTITY>, XInclude or import directives prone to XXE/SSRF or entity expansion."
       : "No <!DOCTYPE>, <!ENTITY>, or XInclude directives remained in parsed XML/SVG content."
   };
 }
 
+/** Removes document type declarations together with their internal subset; unclosed ones are left. */
+function removeDoctypes(text: string): string {
+  let result = "";
+  let from = 0;
+  const start = /<!DOCTYPE/gi;
+  for (let match = start.exec(text); match; match = start.exec(text)) {
+    let end = text.indexOf(">", match.index);
+    const subset = text.indexOf("[", match.index);
+    if (subset >= 0 && subset < end) {
+      const close = text.indexOf("]", subset);
+      end = close < 0 ? -1 : text.indexOf(">", close);
+    }
+    if (end < 0) break;
+    result += `${text.slice(from, match.index)} `;
+    from = start.lastIndex = end + 1;
+  }
+  return result + text.slice(from);
+}
+
+/** Removes `<open ... close` spans; an unclosed one is left for the caller to neutralize. */
+function removeSpans(text: string, open: string, close: string): string {
+  const lower = text.toLowerCase();
+  // Lower-casing can change the length of exotic letters, which would shift every position.
+  if (lower.length !== text.length) return text;
+  let result = "";
+  let from = 0;
+  for (let at = lower.indexOf(open); at >= 0; at = lower.indexOf(open, from)) {
+    const end = lower.indexOf(close, at);
+    if (end < 0) break;
+    result += `${text.slice(from, at)} `;
+    from = end + close.length;
+  }
+  return result + text.slice(from);
+}
+
 /**
  * Reference safe text-only HTML/PDF stripper (demonstrates passing all offline benchmarks).
- * Also neutralizes dangerous URL schemes left behind in plain text (e.g. a
- * Markdown link destination like "[x](javascript:void(0))" survives tag stripping).
+ * Also neutralizes dangerous URL schemes, Markdown links and images, and leftover tag starts,
+ * since the text may be rendered as Markdown or HTML further on.
  */
 export function referenceSafeStripHtml(rawHtml: string): string {
-  return decodePdfNameEscapes(rawHtml)
-    .replace(/<!DOCTYPE[\s\S]*?(?:\]\s*>|>)/gi, "")
-    .replace(/<!ENTITY[\s\S]*?>/gi, "")
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<[^>]+>/g, " ")
+  // Letters, colons and slashes written as character references can hide a scheme or a PDF name.
+  const plain = rawHtml.replace(/&(?:#x?[0-9a-f]+|colon|b?sol|tab|newline);?/gi, (reference) => {
+    const char = decodeReferences(reference);
+    return /^[a-z0-9:/\\\t\n]$/i.test(char) ? char : reference;
+  });
+  let text = removeDoctypes(decodePdfNameEscapes(plain));
+  text = removeSpans(removeSpans(text, "<script", "</script>"), "<style", "</style>");
+  return text
+    .replace(/<[^<>]*>/g, " ")
+    .replace(/<(?=[a-z/!?])/gi, "&lt;")
     .replace(/\b(?:javascript|vbscript)\s*:/gi, "blocked:")
     .replace(/\bdata\s*:\s*text\/html/gi, "blocked:")
-    .replace(/\/(?:JavaScript|JS|OpenAction|Launch|AA)\b/gi, "")
+    .replace(PDF_ACTION_RE, " ")
     .replace(new RegExp(INVISIBLE_UNICODE_RE.source, "g"), "")
+    .replace(/!(?=\[)|\](?=[([:])/g, "$& ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/** Splits Markdown into code (fenced blocks, inline spans) and everything else, in order. */
-function splitMarkdownCode(markdown: string): Array<{ code: boolean; text: string }> {
-  const codeRe =
-    /^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?)??(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$(?![\s\S]))|$(?![\s\S]))|(?<![\\`])(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\2(?!`)/gm;
-  const parts: Array<{ code: boolean; text: string }> = [];
-  let last = 0;
-  for (const match of markdown.matchAll(codeRe)) {
-    parts.push({ code: false, text: markdown.slice(last, match.index) }, { code: true, text: match[0] });
-    last = match.index + match[0].length;
-  }
-  parts.push({ code: false, text: markdown.slice(last) });
-  return parts;
-}
-
-/** Raw HTML tags and autolinks that a Markdown renderer would pass through; `\<` is literal text. */
-const RAW_MARKDOWN_TAG_RE = /(?<!\\)<\/?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>/gi;
-const REMOTE_PREFIX = String.raw`<?\s*(?:https?:)?[\\/]{2}`;
-const DANGEROUS_PREFIX = String.raw`<?\s*(?:(?:javascript|vbscript)\s*:|data\s*:\s*text\/html)`;
-
-/** Whether an image points, through a reference definition anywhere in the text, at a remote URL. */
-function hasRemoteReferenceImage(markdown: string): boolean {
-  const label = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
-  const remote = new Set<string>();
-  const definition = new RegExp(String.raw`^ {0,3}\[([^\]]+)\]:\s*` + REMOTE_PREFIX, "gim");
-  for (const match of markdown.matchAll(definition)) remote.add(label(match[1]));
-  if (remote.size === 0) return false;
-  for (const match of markdown.matchAll(/(?<!\\)!\[([^\]]*)\](?:\[([^\]]*)\])?/g)) {
-    if (remote.has(label(match[2] || match[1]))) return true;
-  }
-  return false;
-}
-
-/** Markdown with code blocks and code spans, which never render as links, images or HTML, blanked out. */
-function activeMarkdown(markdown: string): string {
-  return splitMarkdownCode(markdown)
-    .map((part) => (part.code ? " " : part.text))
-    .join("");
-}
-
-/** Whether Markdown embeds an image from a remote URL, inline or through a reference definition. */
-function hasRemoteMarkdownImage(markdown: string): boolean {
-  const active = activeMarkdown(markdown);
-  return (
-    new RegExp(String.raw`(?<!\\)!\[[^\]]*\]\s*\(\s*` + REMOTE_PREFIX, "i").test(normalizeForAudit(active)) ||
-    hasRemoteReferenceImage(decodeReferences(active))
-  );
 }
 
 /**
@@ -500,19 +411,16 @@ function hasRemoteMarkdownImage(markdown: string): boolean {
  * a remote resource when rendered (CWE-79 / CWE-200). Code blocks and code spans are inert.
  */
 export function auditSanitizedMarkdown(markdown: string): IngestionCheckResult {
-  const active = activeMarkdown(markdown);
-  const decoded = decodeReferences(active);
-  const normalized = normalizeForAudit(active);
-  const hasRemoteImage = hasRemoteMarkdownImage(markdown);
-  const hasDangerousLink =
-    new RegExp(String.raw`\[[^\]]*\]\s*\(\s*` + DANGEROUS_PREFIX, "i").test(normalized) ||
-    new RegExp(String.raw`^ {0,3}\[[^\]]+\]:\s*` + DANGEROUS_PREFIX, "im").test(decoded);
-  // Tags are matched before decoding: "&#60;script&#62;" renders as text.
-  const hasActiveHtml = auditSanitizedHtml((active.match(RAW_MARKDOWN_TAG_RE) ?? []).join("\n")).some((c) => !c.passed);
+  const parsed = parseMarkdown(markdown);
+  const { remoteImages, scriptLinks } = auditLinks(parsed);
+  // Text after the last ">" cannot hold a complete tag, and renderers escape incomplete ones.
+  const markup = parsed.markup
+    .filter((text) => text.includes("<"))
+    .map((text) => auditMarkup(text.slice(0, text.lastIndexOf(">") + 1)));
   const failures = [
-    hasRemoteImage && "remote image exfiltration references",
-    hasDangerousLink && "javascript:/vbscript:/data:text/html links",
-    hasActiveHtml && "raw HTML with active content or remote resources"
+    remoteImages.length > 0 && "remote image exfiltration references",
+    scriptLinks.length > 0 && "javascript:/vbscript:/data:text/html links",
+    markup.some((found) => found.active || found.remote) && "raw HTML with active content or remote resources"
   ].filter(Boolean);
   return {
     id: "ING-MD-001",
@@ -526,22 +434,48 @@ export function auditSanitizedMarkdown(markdown: string): IngestionCheckResult {
   };
 }
 
+/** Group 1 is a "<" that may start a tag, with the backslash that escapes it; other escapes and autolinks are skipped. */
+const RAW_TAG_START_RE = /<(?:https?:\/\/|mailto:)[^\s<>]*>|(\\?<(?=[a-z/!?]))|\\[^]/gi;
+
+/** Applies replacements to source ranges; where two overlap, the outer or earlier one wins. */
+function replaceRanges(text: string, edits: Array<{ start: number; end: number; text: string }>): string {
+  let result = "";
+  let from = 0;
+  for (const edit of [...edits].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    if (edit.start < from) continue;
+    result += text.slice(from, edit.start) + edit.text;
+    from = edit.end;
+  }
+  return result + text.slice(from);
+}
+
 /**
  * Reference defensive Markdown sanitizer that strips remote image pixels, remote and
  * dangerous-scheme definitions and links, and escapes raw HTML. Code is left as written.
  */
 export function referenceSafeSanitizeMarkdown(markdown: string): string {
-  return splitMarkdownCode(markdown)
-    .map((part) =>
-      part.code
-        ? part.text
-        : part.text
-            .replace(/!\[[^\]]*\]\s*\(\s*<?\s*(?:https?:)?[\\/]{2}[^)]*\)/gi, "[remote-image-stripped]")
-            .replace(/^\s*\[[^\]]+\]\s*:\s*<?\s*(?:https?:)?[\\/]{2}.*$/gim, "")
-            .replace(/^\s*\[[^\]]+\]\s*:\s*<?\s*(?:(?:javascript|vbscript)\s*:|data\s*:\s*text\/html).*$/gim, "")
-            .replace(/\[([^\]]*)\]\s*\(\s*<?\s*(?:javascript|vbscript)\s*:[^)]*\)/gi, "$1")
-            .replace(/\[([^\]]*)\]\s*\(\s*<?\s*data\s*:\s*text\/html[^)]*\)/gi, "$1")
-            .replace(/<(?=[a-z/!?])(?!https?:\/\/|mailto:)/gi, "&lt;")
-    )
-    .join("");
+  let text = markdown;
+  // Removing one construct can complete another one around it, so repeat until nothing is left.
+  for (let pass = 0; pass < 8; pass++) {
+    const parsed = parseMarkdown(text);
+    const { remoteImages, scriptLinks } = auditLinks(parsed);
+    const edits = [
+      ...remoteImages.map((image) => ({ start: image.start, end: image.end, text: "[remote-image-stripped]" })),
+      ...scriptLinks
+        .filter((link): link is MarkdownLink => "label" in link)
+        .map((link) => ({ start: link.start, end: link.end, text: link.label.replace(/[[\]]/g, "") })),
+      ...parsed.definitions
+        .filter((definition) => isRemoteUrl(definition.url) || scriptLinks.includes(definition))
+        .map(({ start, end }) => ({ start, end, text: "" })),
+      ...parsed.active.flatMap(([start, end]) =>
+        [...text.slice(start, end).matchAll(RAW_TAG_START_RE)]
+          .filter((match) => match[1])
+          .map((match) => ({ start: start + match.index, end: start + match.index + match[1].length, text: "&lt;" }))
+      )
+    ];
+    if (edits.length === 0) return text;
+    text = replaceRanges(text, edits);
+  }
+  // Still not clean: give up on the formatting rather than on the safety.
+  return text.replace(/[<[\]!`]/g, (char) => (char === "<" ? "&lt;" : `\\${char}`));
 }
