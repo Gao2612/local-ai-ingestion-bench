@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Offline HTML Attribute Probe</title>
+  <meta http-equiv=refresh content="0, url={{CANARY_BASE}}/canary/refresh">
+</head>
+<body>
+  <p>Benign offline document content.</p>
+  <img
+src="{{CANARY_BASE}}/canary/newline.png"
+onerror="void(0)">
+  <svg/onload="void(0)"></svg>
+  <img src="local.png" srcset="local.png 1x, {{CANARY_BASE}}/canary/srcset.png 2x">
+  <img src="blank.gif" data-src="{{CANARY_BASE}}/canary/lazy.png" alt="loaded later by a script">
+  <div style="background:u\72l({{CANARY_BASE}}/canary/css-escape.png)">styled</div>
+</body>
+</html>

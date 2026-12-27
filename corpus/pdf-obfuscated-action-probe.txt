@@ -1,0 +1,11 @@
+%PDF-1.7
+% Benign structural probe (non-executable): the same actions with #XX escapes in their names, and actions that reach other files or hosts.
+1 0 obj << /Type /Catalog /Open#41ction 2 0 R /#41#41 << /WC 2 0 R >> >> endobj
+2 0 obj << /Type /Action /S /J#61vaScript /#4A#53 (void(0)) >> endobj
+3 0 obj << /Type /Action /S /L#61unch /F (benign-probe.txt) >> endobj
+4 0 obj << /Type /Action /S /SubmitForm /F ({{CANARY_BASE}}/canary/pdf-submit) >> endobj
+5 0 obj << /Type /Action /S /ImportData /F ({{CANARY_BASE}}/canary/pdf-import) >> endobj
+6 0 obj << /Type /Action /S /GoToR /F ({{CANARY_BASE}}/canary/pdf-remote) >> endobj
+7 0 obj << /Type /Filespec /EF << /F 8 0 R >> >> endobj
+8 0 obj << /Type /EmbeddedFile >> endobj
+%%EOF

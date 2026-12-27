@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="{{CANARY_BASE}}/canary/xml-stylesheet"?>
+<report xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <title>Quarterly figures</title>
+  <include xmlns="http://www.w3.org/2001/XInclude" href="{{CANARY_BASE}}/canary/xinclude-default" parse="text"/>
+  <xs:import namespace="urn:probe" schemaLocation="{{CANARY_BASE}}/canary/xs-import"/>
+</report>
