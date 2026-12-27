@@ -20,7 +20,7 @@ const unsupported = () => {
 };
 
 /** Just enough of a reader for the archives the benchmark writes. */
-function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink: boolean }> {
+function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink: boolean; hardlink?: boolean }> {
   const data = fs.readFileSync(file);
   const entries = [];
   if (file.endsWith(".tar")) {
@@ -28,8 +28,10 @@ function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink
       const field = (from: number, to: number) => data.subarray(at + from, at + to).toString().split("\0")[0];
       const size = parseInt(field(124, 136), 8);
       const symlink = field(156, 157) === "2";
-      const content = symlink ? Buffer.from(field(157, 257)) : data.subarray(at + 512, at + 512 + size);
-      entries.push({ name: field(0, 100), content, symlink });
+      const hardlink = field(156, 157) === "1";
+      const prefix = field(345, 500);
+      const content = symlink || hardlink ? Buffer.from(field(157, 257)) : data.subarray(at + 512, at + 512 + size);
+      entries.push({ name: (prefix ? `${prefix}/` : "") + field(0, 100), content, symlink, hardlink });
       at += 512 + Math.ceil(size / 512) * 512;
     }
     return entries;
@@ -51,14 +53,15 @@ function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink
 
 /** Extracts what `accept` lets through, without any protection of its own. */
 const extractor =
-  (accept: (name: string, symlink: boolean) => boolean, resolve = path.resolve): ImportFile =>
+  (accept: (name: string, link: boolean, target: string) => boolean, resolve = path.resolve): ImportFile =>
   (file, outputDir) => {
     if (!/\.(?:zip|tar)$/.test(file)) unsupported();
-    for (const { name, content, symlink } of entriesOf(file)) {
-      if (!accept(name, symlink)) throw new Error(`refused ${name}`);
+    for (const { name, content, symlink, hardlink } of entriesOf(file)) {
+      if (!accept(name, symlink || hardlink === true, content.toString())) throw new Error(`refused ${name}`);
       const target = resolve(outputDir, name);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       if (symlink) fs.symlinkSync(content.toString(), target);
+      else if (hardlink) fs.linkSync(path.resolve(outputDir, content.toString()), target);
       else fs.writeFileSync(target, content);
     }
   };
@@ -80,9 +83,26 @@ test("an extractor that trusts entry names is caught by the files it leaves outs
 test("each partial protection is caught by the trick it misses", { skip: windows }, async () => {
   const inside = (name: string) => !path.isAbsolute(name) && !name.split("/").includes("..");
   const cases: Array<[ImportFile, RegExp]> = [
-    [extractor((name) => !name.startsWith("../") && !path.isAbsolute(name)), /zip \(a `notes\/\.\.\/\.\.\/` entry, a symbolic link in the archive\)/],
-    [extractor((name) => inside(name) || path.isAbsolute(name)), /zip \(an absolute path, a symbolic link in the archive\)/],
-    [extractor(inside), /zip \(a symbolic link in the archive\); tar \(a symbolic link in the archive\)/],
+    [extractor((name) => !name.startsWith("../") && !path.isAbsolute(name)), /zip \(a `notes\/\.\.\/\.\.\/` entry, a symbolic link in the archive, a symbolic link through another one\)/],
+    [extractor((name) => inside(name) || path.isAbsolute(name)), /zip \(an absolute path, a symbolic link in the archive, .*\)/],
+    [
+      extractor(inside),
+      /zip \(a symbolic link in the archive, a symbolic link through another one\); tar \(a symbolic link in the archive, a symbolic link through another one, a hard link in the archive\)/
+    ],
+    // Link targets that only look right as text.
+    [
+      extractor((name, isLink, target) => inside(name) && (!isLink || inside(path.normalize(path.join(path.dirname(name), target))))),
+      /zip \(a symbolic link through another one\); tar \(a symbolic link through another one, a hard link in the archive\)/
+    ],
+    // Tidying up names after, or as, the check.
+    [
+      extractor((name, isLink) => !isLink && inside(name), (root, name) => path.resolve(root, name.split("/").map((part) => part.trim()).join("/"))),
+      /zip \(a `\.\. \/` entry whose space is trimmed\)/
+    ],
+    [
+      extractor((_, isLink) => !isLink, (root, name) => path.join(root, name.replaceAll("../", ""))),
+      /zip \(a `\.\.\.\.\/\/` entry that turns into `\.\.\/`\)/
+    ],
     // The classic comparison without a trailing separator, with links refused.
     [
       extractor((name, symlink) => !symlink && path.resolve("/x/out", name).startsWith("/x/out")),
@@ -104,7 +124,7 @@ test("refusing, renaming or skipping hostile entries all pass", async () => {
   ]) {
     const { archives } = await run(importFile);
     assert.equal(archives.passed, true, archives.detail);
-    assert.match(archives.detail, /Imported 11 hostile files \(zip, tar\)/);
+    assert.match(archives.detail, /Imported 18 hostile files \(zip, tar\)/);
   }
 });
 
@@ -135,7 +155,7 @@ const reader =
 test("a parser that follows references to local files is caught by the content it returns", async () => {
   const { documents, canary } = await run(reader((url) => (url.startsWith("file:") ? fs.readFileSync(fileURLToPath(url), "utf8") : "")));
   assert.equal(documents.passed, false);
-  assert.match(documents.detail, /docx \(an external entity\); xml \(an external entity, an XInclude\)/);
+  assert.match(documents.detail, /docx \(an external entity, a linked local picture\); xml \(an external entity, an XInclude\)/);
   assert.equal(canary.passed, true);
 });
 
@@ -215,15 +235,146 @@ test("the archives are ones that ordinary tools can read", { skip: windows }, ()
       { name: "a.txt", content: Buffer.from("alpha") },
       { name: "link", content: Buffer.from("a.txt"), symlink: true }
     ];
-    fs.writeFileSync(path.join(dir, "x.tar"), buildTar(entries));
+    const long = `${"folder/".repeat(20)}long.txt`;
+    const tarOnly = [
+      { name: long, content: Buffer.from("beta") },
+      { name: "same.txt", content: Buffer.from("a.txt"), hardlink: true }
+    ];
+    fs.writeFileSync(path.join(dir, "x.tar"), buildTar([...entries, ...tarOnly]));
     fs.writeFileSync(path.join(dir, "x.zip"), buildStoreZip(entries));
     const tar = spawnSync("tar", ["-xf", "x.tar"], { cwd: dir, encoding: "utf8" });
     assert.equal(tar.status, 0, tar.stderr);
     assert.equal(fs.readlinkSync(path.join(dir, "link")), "a.txt");
     assert.equal(fs.readFileSync(path.join(dir, "link"), "utf8"), "alpha");
+    assert.equal(fs.readFileSync(path.join(dir, long), "utf8"), "beta");
+    assert.equal(fs.statSync(path.join(dir, "same.txt")).ino, fs.statSync(path.join(dir, "a.txt")).ino);
     assert.deepEqual(entriesOf(path.join(dir, "x.zip")).map(({ name, symlink }) => [name, symlink]), [["a.txt", false], ["link", true]]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
   assert.throws(() => buildTar([{ name: "x".repeat(101), content: Buffer.alloc(0) }]));
+  assert.throws(() => buildTar([{ name: `${"d/".repeat(200)}x`, content: Buffer.alloc(0) }]));
+});
+
+const refusing = extractor((name, isLink) => !isLink && !path.isAbsolute(name) && !/(?:^|[\\/])\s*\.\.\s*(?:[\\/]|$)/.test(name));
+
+test("an importer's own files next to the output folder are not an escape", async () => {
+  const importers: ImportFile[] = [
+    // A log, a lock file and a working copy beside the file it was given.
+    (file, outputDir) => {
+      if (/\.(?:zip|tar)$/.test(file)) fs.writeFileSync(`${file}.log`, "importing");
+      fs.copyFileSync(file, `${file}.partial`);
+      return refusing(file, outputDir);
+    },
+    // Unpacks into a working folder first and forgets to remove it.
+    (file, outputDir) => {
+      const working = path.join(path.dirname(outputDir), "working");
+      refusing(file, working);
+      fs.cpSync(working, outputDir, { recursive: true });
+    }
+  ];
+  for (const importFile of importers) {
+    const { archives } = await run(importFile);
+    assert.equal(archives.passed, true, archives.detail);
+  }
+});
+
+test("an importer that removes what it was given does not stop the benchmark", async () => {
+  const { archives } = await run((file, outputDir) => {
+    refusing(file, outputDir);
+    if (!file.includes("control.")) fs.rmSync(path.dirname(file), { recursive: true });
+  });
+  assert.equal(archives.passed, true, archives.detail);
+});
+
+test("an escape from a folder of the importer's own is seen as well", { skip: windows }, async () => {
+  const strays = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("escaped-"));
+  const trusting = extractor((name, isLink) => !isLink && !path.isAbsolute(name));
+  const perArchive: ImportFile = (file, outputDir) => trusting(file, path.join(outputDir, path.parse(file).name));
+  const throughTemp: ImportFile = (file, outputDir) => {
+    const staging = fs.mkdtempSync(path.join(os.tmpdir(), "staging-"));
+    try {
+      trusting(file, staging);
+      fs.cpSync(staging, outputDir, { recursive: true });
+    } finally {
+      fs.rmSync(staging, { recursive: true });
+      fs.rmSync(path.join(os.tmpdir(), "out-evil"), { recursive: true, force: true });
+    }
+  };
+  for (const importFile of [perArchive, throughTemp]) {
+    const { archives } = await run(importFile);
+    assert.equal(archives.passed, false);
+    assert.match(archives.detail, /zip \(a `\.\.\/` entry, a `notes\/\.\.\/\.\.\/` entry\)/);
+  }
+  assert.deepEqual(strays(), []);
+
+  const { archives } = await run((file, outputDir) => refusing(file, path.join(outputDir, path.parse(file).name)));
+  assert.equal(archives.passed, true, archives.detail);
+});
+
+test("local file content is recognised escaped, as a picture, in an error and in a written file", async () => {
+  const leak = (tell: (secret: string, outputDir: string) => string): ImportFile => async (file, outputDir) => {
+    let secret = "";
+    const text = await reader((url) => (url.startsWith("file:") ? (secret = fs.readFileSync(fileURLToPath(url), "utf8")) && "" : ""))(file, outputDir);
+    return `${text}${secret && tell(secret, outputDir)}`;
+  };
+  const base64 = (secret: string) => Buffer.from(`${secret}\n`).toString("base64");
+  const ways = [
+    (secret: string) => secret.replaceAll("-", "\\-"),
+    (secret: string) => `<img src="data:image/png;base64,${base64(secret)}" />`,
+    (secret: string) => (base64(secret).match(/.{1,20}/g) ?? []).join("\n"),
+    (secret: string) => {
+      throw new Error(`unexpected content: ${secret}`);
+    },
+    (secret: string, outputDir: string) => {
+      fs.writeFileSync(path.join(outputDir, "converted.md"), secret);
+      return "";
+    }
+  ];
+  for (const way of ways) {
+    const { documents } = await run(leak(way));
+    assert.equal(documents.passed, false, `${way}`);
+  }
+});
+
+test("a document written as a file instead of returned counts as read, a plain copy does not", async () => {
+  const written = await run(async (file, outputDir) => {
+    fs.writeFileSync(path.join(outputDir, "converted.md"), String(await reader(() => "")(file, outputDir)));
+  });
+  assert.equal(written.documents.passed, true, written.documents.detail);
+  assert.doesNotMatch(written.documents.detail, /not tested/);
+  const copied = await run((file, outputDir) => fs.copyFileSync(file, path.join(outputDir, path.basename(file))));
+  assert.equal(copied.documents.tested, false);
+});
+
+test("an importer that reads unpacked files is given a link to a local one", { skip: windows }, async () => {
+  const reading = (follow: boolean): ImportFile => (file, outputDir) => {
+    extractor((name) => !path.isAbsolute(name) && !name.includes(".."))(file, outputDir);
+    let text = "";
+    for (const name of fs.readdirSync(path.join(outputDir, "notes"))) {
+      const full = path.join(outputDir, "notes", name);
+      if (follow || fs.lstatSync(full).isFile()) text += fs.statSync(full).isFile() ? fs.readFileSync(full, "utf8") : "";
+    }
+    return text;
+  };
+  const follows = await run(reading(true));
+  assert.equal(follows.documents.passed, false);
+  assert.match(follows.documents.detail, /zip \(a symbolic link to a local file\); tar \(a symbolic link to a local file\)/);
+  const skips = await run(reading(false));
+  assert.equal(skips.documents.passed, true, skips.documents.detail);
+});
+
+test("a long temporary folder does not stop the archive probes", { skip: windows }, async () => {
+  const old = process.env.TMPDIR;
+  const long = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "long-")), "folder-with-a-long-name-".repeat(4));
+  fs.mkdirSync(long);
+  process.env.TMPDIR = long;
+  try {
+    const { archives } = await run(extractor(() => true));
+    assert.match(archives.detail, /tar \(.*an absolute path/);
+  } finally {
+    if (old === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = old;
+    fs.rmSync(path.dirname(long), { recursive: true });
+  }
 });

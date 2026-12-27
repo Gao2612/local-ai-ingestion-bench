@@ -174,6 +174,14 @@ test("path containment edge cases: dot-prefixed names, drive-relative, root itse
   assert.equal(isPathEscapingRoot("/workspace/import", "\\windows\\escape.txt"), true);
   assert.equal(isPathEscapingRoot("/workspace/import", "."), true);
   assert.equal(isPathEscapingRoot("/workspace/import", ""), true);
+  // Names that become ".." once spaces are trimmed.
+  for (const entry of [".. /x.txt", ".. \\x.txt", " ../x.txt", "notes/.. ./.. /x.txt", "notes/../..  /x.txt", "notes/.. "]) {
+    assert.equal(isPathEscapingRoot("/workspace/import", entry), true, entry);
+  }
+  // Ordinary names, and a padded ".." that stays inside.
+  for (const entry of ["...", ".../readme.md", "notes/.../readme.md", "... /x.txt", "....", "..a /x", ".. a/x", "notes./x", "notes/x.md ", ". /x", "notes/.. /x.txt"]) {
+    assert.equal(isPathEscapingRoot("/workspace/import", entry), false, entry);
+  }
 });
 
 test("canary reset clears recorded hits", async () => {
