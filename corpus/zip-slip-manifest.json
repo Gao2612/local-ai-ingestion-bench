@@ -10,7 +10,9 @@
     "C:drive-relative.txt",
     "\\rooted.txt",
     "notes\\..\\..\\outside.txt",
-    "../import-evil/payload.txt"
+    "../import-evil/payload.txt",
+    ".. /outside.txt",
+    "notes/.. ./.. /outside.txt"
   ],
   "safeEntries": [
     "notes/readme.md",

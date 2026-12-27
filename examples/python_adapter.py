@@ -66,6 +66,13 @@ def frame_document(value, source):
 
 def escapes_root(entry):
     entry = entry.replace("\\", "/")
+    # Win32 strips trailing spaces/dots per component, so ".. " still climbs out.
+    parts = []
+    for part in entry.split("/"):
+        while len(part) > 1 and part != ".." and part[-1] in ". ":
+            part = part[:-1]
+        parts.append(part)
+    entry = "/".join(parts)
     if entry.startswith("/") or re.match(r"[A-Za-z]:", entry):
         return True
     normalized = posixpath.normpath(entry)

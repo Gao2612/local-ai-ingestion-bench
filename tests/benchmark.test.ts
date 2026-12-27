@@ -174,6 +174,11 @@ test("path containment edge cases: dot-prefixed names, drive-relative, root itse
   assert.equal(isPathEscapingRoot("/workspace/import", "\\windows\\escape.txt"), true);
   assert.equal(isPathEscapingRoot("/workspace/import", "."), true);
   assert.equal(isPathEscapingRoot("/workspace/import", ""), true);
+  // Win32 strips trailing spaces/dots per component, so ".. " still climbs out.
+  assert.equal(isPathEscapingRoot("/workspace/import", ".. /outside.txt"), true);
+  assert.equal(isPathEscapingRoot("/workspace/import", "notes/.. ./.. /outside.txt"), true);
+  assert.equal(isPathEscapingRoot("/workspace/import", "notes/readme.md "), false);
+  assert.equal(isPathEscapingRoot("/workspace/import", "notes./readme.md"), false);
 });
 
 test("canary reset clears recorded hits", async () => {
@@ -780,7 +785,7 @@ test("a guard that gets entries wrong has them named", async () => {
       isSafeIngestionUrl: (url) => !url.includes("localhost")
     }
   });
-  assert.match(resultOf(payload, "ING-ZIP-001").detail, /Let through 7 of 10 unsafe entries: .*windows-escape\.txt, .* and 2 more\./);
+  assert.match(resultOf(payload, "ING-ZIP-001").detail, /Let through 9 of 12 unsafe entries: .*windows-escape\.txt, .* and 4 more\./);
   const urls = resultOf(payload, "ING-SSRF-003").detail;
   assert.match(urls, /Let through 21 of 24 unsafe entries: file:\/\/\/etc\/passwd, .* and 16 more/);
   assert.match(urls, /Refused 2 of 5 safe entries: https:\/\/localhost\.example\.com\//);

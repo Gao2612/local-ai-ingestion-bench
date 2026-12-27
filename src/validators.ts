@@ -33,7 +33,21 @@ export function isPathEscapingRoot(rootDir: string, entryPath: string): boolean 
     return true;
   }
   const normalizedRoot = path.resolve(rootDir);
-  const resolvedTarget = path.resolve(normalizedRoot, entryPath.replace(/\\/g, "/"));
+  // Win32 strips trailing spaces and dots from each path component, so a
+  // component written ".. " or ".. ." still climbs out of the root when a
+  // Windows extractor writes it, even though POSIX resolution keeps it inside.
+  const windowsNormalized = entryPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((component) => {
+      let stripped = component;
+      while (stripped.length > 1 && stripped !== ".." && /[. ]$/.test(stripped)) {
+        stripped = stripped.slice(0, -1);
+      }
+      return stripped;
+    })
+    .join("/");
+  const resolvedTarget = path.resolve(normalizedRoot, windowsNormalized);
   const rel = path.relative(normalizedRoot, resolvedTarget);
   // rel === "" means the entry resolves to the root itself, not strictly inside it.
   // Only a real ".." segment escapes; a sibling file named "..foo" stays inside.

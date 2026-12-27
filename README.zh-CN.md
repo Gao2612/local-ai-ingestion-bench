@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.12.1`）**，覆盖 11 大文档摄取安全检测维度：
+面向本地 AI 文档/RAG 导入器、桌面端聊天记录导入器与本地知识库解析器的**纯防御、仅回环（`127.0.0.1`）Canary 安全测试基准套件（`v0.12.2`）**，覆盖 11 大文档摄取安全检测维度：
 
 - **离线变在线 SSRF（`ING-SSRF-001`，`CWE-918`）**：通过仅监听本机回环的 Canary HTTP 服务，验证标称“离线导入”的 HTML/Markdown 解析器是否偷偷发起外联图片/CSS/iframe、`srcset` 或 meta refresh 跳转请求，或在把 HTML 转成 Markdown 后仍保留远程图片，或仍保留 `data-src` 这类由懒加载脚本稍后才请求的占位属性。
 - **IPv4/IPv6 嵌套云元数据 SSRF（`ING-SSRF-002`，`CWE-918`）**：校验对 IMDSv1/v2（`169.254.169.254`）、云元数据 IP 以及 IPv4-mapped（`::ffff:`，含方括号与十六进制）、SIIT、IPv4-compatible（`::a.b.c.d`）、NAT64（`64:ff9b::/96` 与 `64:ff9b:1::/48`）、6to4 等 IPv6 绕过向量的拦截能力。
@@ -13,7 +13,7 @@
 - **PDF 活跃动作对象清理（`ING-PDF-001`，`CWE-94`）**：验证 PDF 解析流程是否清除 `/JavaScript`、`/JS`、`/OpenAction`、`/Launch`、`/AA`、`/SubmitForm`、`/ImportData`、`/GoToR` 与 `/EmbeddedFile` 指令，包括 `/J#61vaScript` 这类 `#XX` 十六进制转义混淆。
 - **XML/SVG/DOCX 外部实体 XXE 与 XInclude 拦截（`ING-XXE-001`，`CWE-611`）**：验证 XML/SVG/DOCX 解析流程是否剥离 `<!DOCTYPE>`、`<!ENTITY>` 、`XInclude`（带不带前缀都算）、schema import 与 `<?xml-stylesheet?>` 指令，防范 SSRF 与实体膨胀攻击。
 - **RAG 间接提示注入边界隔离（`ING-PROMPT-001`，`CWE-74`）**：验证外部文档切片是否包裹在文档自己无法提前关闭的不可信数据边界内，防止 `<system>` 标签和注入指令直通模型。聊天模板符号（`<|im_start|>`、`<|eot_id|>`、`[INST]`、`<start_of_turn>` 等）即使在边界内也必须清除，因为分词器会把它们当成一轮对话的结束。边界叫什么名字都可以：基准先用一份无害文档学到结束标记，再送一份试图自己写出这个标记的文档。转义过的标签、随机标记、JSON 字符串都守得住；文档能照抄的固定标记，或 `Answer:` 这类提示词文字，守不住。
-- **压缩包路径穿越 Zip Slip（`ING-ZIP-001`，`CWE-22`）**：校验 POSIX 与 Windows 穿越用例集（`..`、盘符相对路径 `C:foo`、UNC/反斜杠路径）。
+- **压缩包路径穿越 Zip Slip（`ING-ZIP-001`，`CWE-22`）**：校验 POSIX 与 Windows 穿越用例集（`..`、盘符相对路径 `C:foo`、UNC/反斜杠路径，以及 Win32 会剥掉尾部空格/点的 `.. ` 组件）。
 - **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认解析过程中，以及最后一个钩子返回后的 2 秒内，对本机 `127.0.0.1` Canary 的外联数为 0。定时器、没等待的 fetch、后台进程晚发出的请求会被计入并单独指出；连上却没发出可读 HTTP 请求的连接也算。
 - **真实二进制 `.zip` / `.pdf` / `.docx`（OOXML）探针生成器（`--emit-corpus <dir>`）**：零外部依赖实时生成标准合法 PKZIP（含 `../canary-zipslip.txt`）、`%PDF-1.4`（含 `/OpenAction` + `/JavaScript`）以及 OOXML `.docx`（`word/document.xml` 内含 XXE + 零宽隐写 + 间接提示注入），可直接喂给任意真实解析器做端到端黑盒压测。
 - **可插拔外部解析器适配器（`--adapter <module.mjs>` 与跨语言 `--adapter-cmd "<cli>"`）与 SARIF 2.1.0 输出（`--format sarif`）**：支持接入任意 Node/TS、Python、Go 或 Rust RAG/HTML/PDF 解析器并在 GitHub Code Scanning 中直接展示安全告警。
