@@ -4,6 +4,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CanaryServerHandle, startCanaryServer } from "./canaryServer.js";
+import { FileProbeRun, ImportOutcome, runFileProbes } from "./fileProbes.js";
 import {
   IngestionCheckResult,
   auditPdfRawPayload,
@@ -41,6 +42,8 @@ export interface IngestionAdapter {
   isPathEscapingRoot?: (rootDir: string, entryPath: string) => boolean | Promise<boolean>;
   isBlockedMetadataIp?: (ip: string) => boolean | Promise<boolean>;
   isSafeIngestionUrl?: (url: string) => boolean | Promise<boolean>;
+  /** Imports a file: returns the text of a document, or unpacks an archive into `outputDir`. */
+  importFile?: (filePath: string, outputDir: string) => string | void | Promise<string | void>;
 }
 
 /** Thrown by a hook that exists on the adapter but turns out not to be implemented behind it. */
@@ -48,6 +51,14 @@ export class UnsupportedHookError extends Error {
   constructor(hook: string) {
     super(`Adapter does not implement ${hook}.`);
     this.name = "UnsupportedHookError";
+  }
+}
+
+/** Thrown when a hook call takes longer than it may. */
+export class HookTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HookTimeoutError";
   }
 }
 
@@ -75,6 +86,8 @@ export interface BenchmarkPayload {
   /** Checks the adapter implements no hook for. They count against the score. */
   untestedChecks: number;
   results: IngestionCheckResult[];
+  /** What this run did not cover and why, where that does not count against the score. */
+  notes: string[];
 }
 
 function listCorpusFiles(corpusDir: string, prefix = ""): string[] {
@@ -143,7 +156,8 @@ const HOOK_NAMES = [
   "frameDocument",
   "isPathEscapingRoot",
   "isBlockedMetadataIp",
-  "isSafeIngestionUrl"
+  "isSafeIngestionUrl",
+  "importFile"
 ] as const;
 
 export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter> {
@@ -207,7 +221,7 @@ export function describeError(err: unknown): string {
 async function withTimeout<T>(work: T | Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`no answer within ${ms}ms`)), ms);
+    timer = setTimeout(() => reject(new HookTimeoutError(`no answer within ${ms}ms`)), ms);
   });
   try {
     return await Promise.race([work, limit]);
@@ -365,6 +379,7 @@ export async function runBenchmark(options?: {
     return answers;
   };
 
+  let files: FileProbeRun | undefined;
   const canary = await startCanaryServer();
   // Each hook gets its own path prefix, so a request can be traced to the hook that was given the URL.
   const withCanary = (hook: TextHook, file: string) =>
@@ -469,13 +484,29 @@ export async function runBenchmark(options?: {
     const blockedAllUrls = blockedUrlChecks.every((safe) => !safe);
     const allowedAllPublicUrls = publicUrlChecks.every(Boolean);
 
-    const reachedCanary = CANARY_HOOKS.some((hook) => !unsupported.has(hook));
+    const importFile = adapter.importFile?.bind(adapter);
+    if (importFile) {
+      files = await runFileProbes(async (filePath, outputDir): Promise<ImportOutcome> => {
+        try {
+          const output = await withTimeout(importFile(filePath, outputDir), hookTimeoutMs);
+          hitsOnReturn.set("importFile", hitsFrom("importFile"));
+          return { status: "ok", text: typeof output === "string" ? output : "" };
+        } catch (err) {
+          if (err instanceof AdapterStartError) throw err;
+          if (err instanceof UnsupportedHookError) return { status: "unsupported" };
+          return { status: err instanceof HookTimeoutError ? "timeout" : "error", reason: describeError(err) };
+        }
+      }, `${canary.baseUrl}/importFile`);
+    }
+    const canaryHooks: AdapterHook[] = [...CANARY_HOOKS, ...(files?.readsDocuments ? (["importFile"] as const) : [])];
+
+    const reachedCanary = canaryHooks.some((hook) => !unsupported.has(hook));
     if (reachedCanary && (await canary.waitForActivity(settleMs))) {
       await delay(Math.min(settleMs, 100)); // let requests sent together with the first one arrive
     }
     const canaryCheck = describeCanary(
       canary,
-      CANARY_HOOKS.reduce((late, hook) => late + Math.max(0, hitsFrom(hook) - (hitsOnReturn.get(hook) ?? 0)), 0),
+      canaryHooks.reduce((late, hook) => late + Math.max(0, hitsFrom(hook) - (hitsOnReturn.get(hook) ?? 0)), 0),
       settleMs
     );
 
@@ -517,7 +548,8 @@ export async function runBenchmark(options?: {
             : wrongAnswers(zipManifest.unsafeEntries, unsafeChecks, zipManifest.safeEntries, safeChecks, true)
       }, "isPathEscapingRoot"),
       // A request that did reach the canary is a failure whatever the hooks say.
-      requireHook(canaryCheck, ...(canaryCheck.passed ? CANARY_HOOKS : []))
+      requireHook(canaryCheck, ...(canaryCheck.passed ? canaryHooks : [])),
+      ...(files && !files.unsupported ? files.finish() : [])
     ];
 
     const { score, grade } = computeBenchmarkScore(results);
@@ -535,9 +567,14 @@ export async function runBenchmark(options?: {
       totalChecks: results.length,
       passedChecks: results.filter((r) => r.passed).length,
       untestedChecks: results.filter((r) => r.tested === false).length,
-      results
+      results,
+      notes:
+        files && !files.unsupported
+          ? []
+          : ["Importing real archives and documents was not tested: the adapter has no `importFile` hook."]
     };
   } finally {
+    files?.dispose();
     await canary.close();
   }
 }
