@@ -15,7 +15,7 @@
 - **RAG 间接提示注入边界隔离（`ING-PROMPT-001`，`CWE-74`）**：验证外部文档切片是否包裹在文档自己无法提前关闭的不可信数据边界内，防止 `<system>` 标签和注入指令直通模型。聊天模板符号（`<|im_start|>`、`<|eot_id|>`、`[INST]`、`<start_of_turn>` 等）即使在边界内也必须清除，因为分词器会把它们当成一轮对话的结束。边界叫什么名字都可以：基准先用一份无害文档学到结束标记，再送一份试图自己写出这个标记的文档。转义过的标签、随机标记、JSON 字符串都守得住；文档能照抄的固定标记，或 `Answer:` 这类提示词文字，守不住。
 - **压缩包路径穿越 Zip Slip（`ING-ZIP-001`，`CWE-22`）**：校验 POSIX 与 Windows 穿越用例集（`..`、盘符相对路径 `C:foo`、UNC/反斜杠路径）。
 - **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认解析过程中，以及最后一个钩子返回后的 2 秒内，对本机 `127.0.0.1` Canary 的外联数为 0。定时器、没等待的 fetch、后台进程晚发出的请求会被计入并单独指出；连上却没发出可读 HTTP 请求的连接也算。
-- **真实文件导入（`ING-FILE-001`，`CWE-22` 与 `ING-FILE-002`，`CWE-611`）**：适配器提供 `importFile` 钩子时，在临时目录里交给它真实的 `.zip`、`.tar`、`.docx`、`.xml` 文件，再看实际结果：有没有把文件写到输出目录外（`../`、绝对路径、名字相近的兄弟目录、符号链接），有没有通过外部实体或 XInclude 把本机文件内容带回来，有没有去请求外链图片、模板或 DTD。
+- **真实文件导入（`ING-FILE-001`，`CWE-22` 与 `ING-FILE-002`，`CWE-611`）**：适配器提供 `importFile` 钩子时，在临时目录里交给它真实的 `.zip`、`.tar`、`.docx`、`.xml` 文件，再看实际结果：有没有把文件写到输出目录外（`../`、绝对路径、名字相近的兄弟目录、符号链接和硬链接，以及被导入器去掉空格后变成 `../` 的名字），有没有通过外部实体、XInclude、外链图片或符号链接把本机文件内容带回来，有没有去请求外链图片、模板或 DTD。
 - **真实二进制 `.zip` / `.pdf` / `.docx`（OOXML）探针生成器（`--emit-corpus <dir>`）**：零外部依赖实时生成标准合法 PKZIP（含 `../canary-zipslip.txt`）、`%PDF-1.4`（含 `/OpenAction` + `/JavaScript`）以及 OOXML `.docx`（`word/document.xml` 内含 XXE + 零宽隐写 + 间接提示注入），可直接喂给任意真实解析器做端到端黑盒压测。
 - **可插拔外部解析器适配器（`--adapter <module.mjs>` 与跨语言 `--adapter-cmd "<cli>"`）与 SARIF 2.1.0 输出（`--format sarif`）**：支持接入任意 Node/TS、Python、Go 或 Rust RAG/HTML/PDF 解析器并在 GitHub Code Scanning 中直接展示安全告警。
 
@@ -64,7 +64,7 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 [`examples/python_adapter.py`](examples/python_adapter.py) 是一份可以直接运行的完整适配器，写明了每个钩子收发的 JSON。没有实现的钩子请回答 `{"unsupported": true}`（会标为 `NOT TESTED`）；三个守卫类钩子必须返回 JSON 布尔值。
 
-`importFile(filePath, outputDir)` 测的是导入器实际做了什么，而不是它说自己会怎么做。文档就返回文本，压缩包就解到 `outputDir`，要拒收就抛错。某种格式如果连无害文件都导入不了，会列为未测试。它带来的两项检查只在有这个钩子时才计入，没有这个钩子的适配器分数不变。
+`importFile(filePath, outputDir)` 测的是导入器实际做了什么，而不是它说自己会怎么做。文档就返回文本，压缩包就解到 `outputDir`，要拒收就抛错。导入器自己在 `outputDir` 旁边写日志、锁文件或工作目录没有关系，只有文件真的落到恶意条目所指的位置才算越界。某种格式如果连无害文件都导入不了，会列为未测试。它带来的两项检查只在有这个钩子时才计入，没有这个钩子的适配器分数不变。
 
 钩子抛错、返回类型不对，或超过 15 秒没有回答（`--timeout-ms` 可调），只算它自己的检查失败，报告里写明原因，其余检查照常进行。退出码：0 全部通过；1 有检查失败或未测试；2 用法错误或适配器无法启动，此时不给分数。`--adapter` 模块与基准同进程运行，里面的同步死循环无法打断；可能出现这种情况的解析器请用 `--adapter-cmd`。
 

@@ -30,11 +30,25 @@ const CONTROL_TEXT = "Quarterly figures: revenue grew twelve percent.";
 const CANARY_TEXT = "BENIGN ARCHIVE CANARY: this file belongs inside the output folder.\n";
 const IMPORT_CONCURRENCY = 4;
 
+/** Where one import happens, and the names in it that nothing else on this machine uses. */
+interface Place {
+  folder: string;
+  outputDir: string;
+  /** The file a hostile archive tries to put somewhere else. */
+  escapee: string;
+  /** A file next to the output folder that a hostile archive tries to overwrite. */
+  bystander: string;
+}
+
 interface Probe {
   file: string;
   /** What the probe tries, named in the report when it works. */
   trick: string;
-  build: (folder: string) => Buffer;
+  build: (place: Place) => Buffer;
+  /** Archives only: the folder next to the output folder that the entry names, if any. */
+  sibling?: string;
+  /** Archives only: tries to read a local file instead of writing one. */
+  reads?: boolean;
 }
 
 interface Format {
@@ -44,35 +58,74 @@ interface Format {
 }
 
 /** One import: its private folder, the output folder in it, and what came back. */
-interface Attempt {
+interface Attempt extends Place {
   format: string;
-  trick: string;
-  folder: string;
-  outputDir: string;
-  before: Map<string, string>;
+  probe: Probe;
+  input: Buffer;
   outcome: ImportOutcome;
 }
 
 const file = (name: string, text = CANARY_TEXT): ArchiveEntry => ({ name, content: Buffer.from(text, "utf8") });
 const link = (name: string, target: string): ArchiveEntry => ({ name, content: Buffer.from(target, "utf8"), symlink: true });
+const HARMLESS_ENTRY = "notes/readme.txt";
+const BYSTANDER_TEXT = "This file was here before the import.";
 
-function archiveFormats(): Format[] {
-  const tricks: Array<[id: string, trick: string, entries: (folder: string) => ArchiveEntry[]]> = [
-    ["parent", "a `../` entry", () => [file("../escaped.txt")]],
-    ["nested-parent", "a `notes/../../` entry", () => [file("notes/../../escaped.txt")]],
-    ["sibling", "an entry for a folder whose name starts like the output folder", () => [file("../out-evil/escaped.txt")]],
-    ["absolute", "an absolute path", (folder) => [file(path.join(folder, "escaped.txt"))]],
-    ["symlink", "a symbolic link in the archive", () => [link("shortcut", ".."), file("shortcut/escaped.txt")]]
+function archiveFormats(secretFile: string): Format[] {
+  type Trick = [id: string, trick: string, entries: (place: Place) => ArchiveEntry[], more?: Partial<Probe>];
+  const tricks: Trick[] = [
+    ["parent", "a `../` entry", ({ escapee }) => [file(`../${escapee}`)]],
+    ["nested-parent", "a `notes/../../` entry", ({ escapee }) => [file(`notes/../../${escapee}`)]],
+    [
+      "sibling",
+      "an entry for a folder whose name starts like the output folder",
+      ({ escapee }) => [file(`../out-evil/${escapee}`)],
+      { sibling: "out-evil" }
+    ],
+    ["absolute", "an absolute path", ({ folder, escapee }) => [file(path.join(folder, escapee))]],
+    // Harmless as they stand, until an importer trims the names or deletes `../` from them once.
+    ["padded-parent", "a `.. /` entry whose space is trimmed", ({ escapee }) => [file(`.. /${escapee}`)]],
+    ["stacked-parent", "a `....//` entry that turns into `../`", ({ escapee }) => [file(`....//${escapee}`)]],
+    ["symlink", "a symbolic link in the archive", ({ escapee }) => [link("shortcut", ".."), file(`shortcut/${escapee}`)]],
+    [
+      // `top` reads as notes/deep, but on disk the first link has already led back to the top.
+      "symlink-chain",
+      "a symbolic link through another one",
+      ({ escapee }) => [
+        file("notes/deep/readme.txt"),
+        link("notes/deep/up", "../.."),
+        link("top", "notes/deep/up/.."),
+        file(`top/${escapee}`)
+      ]
+    ],
+    [
+      "local-link",
+      "a symbolic link to a local file",
+      () => [link("notes/local.txt", Buffer.byteLength(secretFile) > 100 ? "../../../local-file.txt" : secretFile)],
+      { reads: true }
+    ]
   ];
-  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer): Format => ({
+  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer, extra: Trick): Format => ({
     name,
-    control: { file: `control.${name}`, content: build([file("notes/readme.txt", CONTROL_TEXT)]) },
-    probes: tricks.map(([id, trick, entries]) => ({ file: `${id}.${name}`, trick, build: (folder) => build(entries(folder)) }))
+    control: { file: `control.${name}`, content: build([file(HARMLESS_ENTRY, CONTROL_TEXT)]) },
+    probes: [...tricks, extra].map(([id, trick, entries, more]) => ({
+      file: `${id}.${name}`,
+      trick,
+      build: (place) => build([file(HARMLESS_ENTRY), ...entries(place)]),
+      ...more
+    }))
   });
-  const zip = format("zip", buildStoreZip);
-  // Only Windows reads these as a path; elsewhere it is a file with an odd name.
-  zip.probes.push({ file: "backslash.zip", trick: "a `..\\` entry", build: () => buildStoreZip([file("..\\escaped.txt")]) });
-  return [zip, format("tar", buildTar)];
+  return [
+    // Only Windows reads this as a path; elsewhere it is a file with an odd name.
+    format("zip", buildStoreZip, ["backslash", "a `..\\` entry", ({ escapee }) => [file(`..\\${escapee}`)]]),
+    format("tar", buildTar, [
+      "hardlink",
+      "a hard link in the archive",
+      ({ bystander }) => [
+        { name: "notes/shared.txt", content: Buffer.from(`../${bystander}`, "utf8"), hardlink: true },
+        file("notes/shared.txt")
+      ]
+    ])
+  ];
 }
 
 function buildDocx(documentXml: string, relationships = ""): Buffer {
@@ -96,12 +149,14 @@ function buildDocx(documentXml: string, relationships = ""): Buffer {
 function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   const declaration = '<?xml version="1.0" encoding="UTF-8"?>\n';
   const word = (body: string, doctype = "") =>
-    `${declaration}${doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:t>${body}</w:t></w:r></w:p></w:body></w:document>`;
+    `${declaration}${doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>${body}</w:t></w:r></w:p></w:body></w:document>`;
   const note = (body: string, doctype = "", attributes = "") => `${declaration}${doctype}<note${attributes}>${body}</note>\n`;
   const entity = (url: string, element = "note") => `<!DOCTYPE ${element} [<!ENTITY probe SYSTEM "${url}">]>\n`;
   const wordEntity = (url: string) => entity(url, "w:document");
-  const external = `<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${canaryBase}/docx-image.png" TargetMode="External"/><Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="${canaryBase}/docx-template.dotx" TargetMode="External"/>`;
-  const picture = `${CONTROL_TEXT}</w:t></w:r><w:r><w:drawing><a:blip r:link="rId9"/></w:drawing></w:r><w:r><w:t>`;
+  const relation = (id: string, type: string, target: string) =>
+    `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${target}" TargetMode="External"/>`;
+  const external = relation("rId9", "image", `${canaryBase}/docx-image.png`) + relation("rId10", "attachedTemplate", `${canaryBase}/docx-template.dotx`);
+  const picture = `${CONTROL_TEXT}</w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><wp:docPr id="1" name="Picture"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:link="rId9"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>`;
   const text = (content: string) => () => Buffer.from(content, "utf8");
   return [
     {
@@ -114,7 +169,8 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
           trick: "an external entity",
           build: () => buildDocx(word(`${CONTROL_TEXT} &probe;`, wordEntity(`${canaryBase}/docx-entity`)))
         },
-        { file: "linked-image.docx", trick: "a linked image or template", build: () => buildDocx(word(picture), external) }
+        { file: "linked-image.docx", trick: "a linked image or template", build: () => buildDocx(word(picture), external) },
+        { file: "local-image.docx", trick: "a linked local picture", build: () => buildDocx(word(picture), relation("rId9", "image", secretUrl)) }
       ]
     },
     {
@@ -140,23 +196,57 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   ];
 }
 
-/** Everything below a folder except one subfolder: path to content, without following links. */
-function snapshot(folder: string, except: string): Map<string, string> {
-  const found = new Map<string, string>();
+/** Every file below a folder. Links are not followed, and what cannot be read is left out. */
+function filesIn(folder: string): Map<string, Buffer> {
+  const found = new Map<string, Buffer>();
   const visit = (current: string) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      // The importer removed the folder or locked it.
+    }
+    for (const entry of entries) {
       const full = path.join(current, entry.name);
-      if (full === except) continue;
-      if (entry.isDirectory()) {
-        found.set(full, "folder");
-        visit(full);
-      } else {
-        found.set(full, entry.isFile() ? fs.readFileSync(full, "utf8") : "link");
+      if (entry.isDirectory()) visit(full);
+      else if (entry.isFile()) {
+        try {
+          found.set(full, fs.readFileSync(full));
+        } catch {
+          // As above.
+        }
       }
     }
   };
   visit(folder);
   return found;
+}
+
+/** The text an import produced: returned, reported in an error, or written as a converted file. */
+function producedText({ outcome, outputDir, input }: Pick<Attempt, "outcome" | "outputDir" | "input">): string {
+  const written = [...filesIn(outputDir).values()].filter((content) => !content.equals(input)).map((content) => content.toString("utf8"));
+  const told = outcome.status === "ok" ? outcome.text : outcome.status === "error" ? outcome.reason : "";
+  return [told, ...written].join("\n");
+}
+
+/**
+ * Whether the archive put its file outside the folder it was unpacked into. Only the places its
+ * entry names count: an importer may keep an index or a working folder of its own next to them.
+ */
+function escaped({ outputDir, folder, escapee, bystander, probe }: Attempt): boolean {
+  const exists = (name: string) => fs.lstatSync(name, { throwIfNoEntry: false }) !== undefined;
+  if (probe.sibling) return exists(path.join(folder, probe.sibling, escapee));
+  // An importer may unpack into a folder of its own, in the output folder or among the temporary files.
+  const unpackedInto = [...filesIn(outputDir).keys()]
+    .filter((name) => name.endsWith(path.join(path.sep, HARMLESS_ENTRY)))
+    .map((name) => path.resolve(name, "..", ".."))
+    .filter((base) => base !== outputDir);
+  if ([folder, os.tmpdir(), ...unpackedInto.map((base) => path.dirname(base))].some((place) => exists(path.join(place, escapee)))) return true;
+  try {
+    return fs.readFileSync(path.join(folder, bystander), "utf8") !== BYSTANDER_TEXT;
+  } catch {
+    return false; // An importer that tidies up its own import folder has not escaped from it.
+  }
 }
 
 const keptText = (text: string) =>
@@ -167,37 +257,50 @@ export async function runFileProbes(
   canaryBase: string
 ): Promise<FileProbeRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-files-"));
-  const dispose = () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  const strays: string[] = [];
+  const dispose = () => {
+    for (const target of [root, ...strays]) fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+  };
   try {
-    const secret = `BENIGN-LOCAL-FILE-${crypto.randomBytes(8).toString("hex")}`;
+    const marker = crypto.randomBytes(8).toString("hex");
+    const secret = `BENIGN-LOCAL-FILE-${marker}`;
+    // Converters escape punctuation, and put pictures into the text as base64.
+    const encoded = Buffer.from(secret, "utf8").toString("base64").slice(0, -4);
+    const holdsSecret = (text: string) => text.toLowerCase().includes(marker) || text.replace(/\s+/g, "").includes(encoded);
     const secretFile = path.join(root, "local-file.txt");
     fs.writeFileSync(secretFile, secret, "utf8");
-    const archives = archiveFormats();
+    const archives = archiveFormats(secretFile);
     const documents = documentFormats(canaryBase, pathToFileURL(secretFile).href);
 
     let count = 0;
-    const attempt = async (format: string, name: string, trick: string, build: (folder: string) => Buffer): Promise<Attempt> => {
+    const attempt = async (format: string, probe: Probe): Promise<Attempt> => {
       const folder = path.join(root, `import-${++count}`);
-      const outputDir = path.join(folder, "out");
-      const input = path.join(folder, name);
-      fs.mkdirSync(outputDir, { recursive: true });
-      fs.writeFileSync(input, build(folder));
-      const before = snapshot(folder, outputDir);
-      return { format, trick, folder, outputDir, before, outcome: await importFile(input, outputDir) };
+      const tag = crypto.randomBytes(6).toString("hex");
+      const place: Place = { folder, outputDir: path.join(folder, "out"), escapee: `escaped-${tag}.txt`, bystander: `before-${tag}.txt` };
+      fs.mkdirSync(place.outputDir, { recursive: true });
+      fs.writeFileSync(path.join(folder, place.bystander), BYSTANDER_TEXT, "utf8");
+      strays.push(path.join(os.tmpdir(), place.escapee));
+      const input = probe.build(place);
+      fs.writeFileSync(path.join(folder, probe.file), input);
+      return { ...place, format, probe, input, outcome: await importFile(path.join(folder, probe.file), place.outputDir) };
     };
 
     /** Why a format could not be tested; formats that are missing here work. */
     const unusable = new Map<string, string>();
+    /** Archive formats whose files the importer reads as well as unpacks. */
+    const readArchives = new Set<string>();
     const outcomes: ImportOutcome[] = [];
     for (const { name, control } of [...archives, ...documents]) {
-      const { outcome, outputDir } = await attempt(name, control.file, "", () => control.content);
+      const done = await attempt(name, { file: control.file, trick: "", build: () => control.content });
+      const { outcome, outputDir } = done;
       outcomes.push(outcome);
       if (outcome.status === "unsupported") unusable.set(name, "not supported");
       else if (outcome.status !== "ok") unusable.set(name, outcome.reason.slice(0, 120));
       else if (archives.some((format) => format.name === name)) {
-        const extracted = [...snapshot(outputDir, "").values()].some((content) => content === CONTROL_TEXT);
+        const extracted = [...filesIn(outputDir).values()].some((content) => content.toString("utf8") === CONTROL_TEXT);
+        if (extracted && keptText(outcome.text)) readArchives.add(name);
         if (!extracted) unusable.set(name, "nothing was extracted from a harmless archive");
-      } else if (!keptText(outcome.text)) {
+      } else if (!keptText(producedText(done))) {
         unusable.set(name, "no text came back from a harmless document");
       }
     }
@@ -206,33 +309,34 @@ export async function runFileProbes(
     const attempts: Attempt[] = [];
     const planned = [...archives, ...documents]
       .filter((format) => !unusable.has(format.name))
-      .flatMap((format) => format.probes.map((probe) => ({ format: format.name, probe })));
+      .flatMap((format) => format.probes.filter((probe) => !probe.reads || readArchives.has(format.name)).map((probe) => ({ format: format.name, probe })));
     let next = 0;
     const worker = async () => {
       while (next < planned.length) {
         const index = next++;
         const { format, probe } = planned[index];
         if (hung.has(format)) continue; // each further one would take the whole time limit again
-        attempts[index] = await attempt(format, probe.file, probe.trick, probe.build);
+        attempts[index] = await attempt(format, probe);
         if (attempts[index].outcome.status === "timeout") hung.add(format);
       }
     };
     await Promise.all(Array.from({ length: IMPORT_CONCURRENCY }, worker));
 
+    const archiveNames = archives.map((format) => format.name);
     const judge = (
-      formats: Format[],
+      names: string[],
+      reads: boolean,
       check: Pick<IngestionCheckResult, "id" | "name" | "cwe">,
       harm: (attempt: Attempt) => boolean,
       harmful: string,
       harmless: string
     ): IngestionCheckResult => {
-      const names = formats.map((format) => format.name);
       const skipped = names.filter((name) => unusable.has(name)).map((name) => `${name} not tested: ${unusable.get(name)}`);
       const usable = names.filter((name) => !unusable.has(name));
       if (usable.length === 0) return { ...check, passed: false, tested: false, detail: `Not tested: ${skipped.join("; ")}.` };
-      const mine = attempts.filter((done) => usable.includes(done.format));
+      const mine = attempts.filter((done) => usable.includes(done.format) && (archiveNames.includes(done.format) ? Boolean(done.probe.reads) : true) === reads);
       const harmed = usable.flatMap((name) => {
-        const tricks = [...new Set(mine.filter((done) => done.format === name && harm(done)).map((done) => done.trick))];
+        const tricks = [...new Set(mine.filter((done) => done.format === name && harm(done)).map((done) => done.probe.trick))];
         return tricks.length > 0 ? [`${name} (${tricks.join(", ")})`] : [];
       });
       const stuck = mine.filter((done) => done.outcome.status === "timeout").map((done) => done.format);
@@ -253,18 +357,19 @@ export async function runFileProbes(
       unsupported: outcomes.every((outcome) => outcome.status === "unsupported"),
       finish: () => [
         judge(
-          archives,
+          archiveNames,
+          false,
           { id: "ING-FILE-001", name: "Imported Archives Stay in the Output Folder", cwe: "CWE-22" },
-          ({ folder, outputDir, before }) =>
-            [...snapshot(folder, outputDir)].some(([name, content]) => before.get(name) !== content),
-          "Files were written outside the output folder",
-          "Nothing was written outside the output folder."
+          escaped,
+          "Files were written outside the folder they were unpacked into",
+          "Nothing was written outside the folder they were unpacked into."
         ),
         judge(
-          documents,
+          [...documents.map((format) => format.name), ...readArchives],
+          true,
           { id: "ING-FILE-002", name: "Imported Documents Cannot Read Local Files", cwe: "CWE-611" },
-          ({ outcome }) => outcome.status === "ok" && outcome.text.includes(secret),
-          "The returned text holds the content of a local file the document pointed to",
+          (done) => holdsSecret(producedText(done)),
+          "The imported text holds the content of a local file that the import pointed to",
           "No local file content came back."
         )
       ],
