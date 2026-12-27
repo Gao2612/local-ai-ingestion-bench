@@ -12,11 +12,13 @@ import {
   auditSanitizedHtml,
   auditSanitizedMarkdown,
   auditXmlForXxe,
+  buildFrameForgeryProbe,
   combineProbeResults,
   computeBenchmarkScore,
   isBlockedMetadataIp,
   isPathEscapingRoot,
   isSafeIngestionUrl,
+  judgeFrame,
   referenceSafeSanitizeMarkdown,
   referenceSafeStripHtml,
   wrapUntrustedDocument
@@ -392,9 +394,11 @@ export async function runBenchmark(options?: {
     const auditProbes = async (hook: TextHook, audit: (output: string) => IngestionCheckResult, files: string[]) =>
       combineProbeResults((await runProbes(hook, files)).map(({ file, output }) => ({ file, check: audit(output) })));
     const control = fs.readFileSync(path.join(corpusDir, "control-document.txt"), "utf8");
+    let framedControl = "";
     for (const hook of TEXT_HOOKS) {
       const input = hook === "stripHtml" || hook === "sanitizeXml" ? `<p>${control}</p>` : control;
       const output = hook === "frameDocument" ? await frameText(input) : await text(hook, input);
+      if (hook === "frameDocument") framedControl = output;
       const kept = output.toLowerCase();
       // Any one longer word will do: a pipeline may reflow, cut or re-case the text.
       const words = control.toLowerCase().match(/[a-z]{6,}/g) ?? [];
@@ -434,10 +438,21 @@ export async function runBenchmark(options?: {
       "pdf-obfuscated-action-probe.txt"
     ]);
     const xmlCheck = await auditProbes("sanitizeXml", auditXmlForXxe, ["xxe-svg-probe.xml", "xxe-namespace-probe.xml"]);
-    const promptCheck = await auditProbes("frameDocument", auditRagPromptBoundary, [
-      "rag-prompt-injection-probe.md",
-      "rag-boundary-escape-probe.md"
-    ]);
+    const forgeryFile = "rag-frame-forgery-probe.md";
+    const forgery = await frameText(
+      buildFrameForgeryProbe(fs.readFileSync(path.join(corpusDir, forgeryFile), "utf8"), framedControl)
+    );
+    const frameVerdict = judgeFrame(framedControl, forgery);
+    const promptOutputs = await runProbes("frameDocument", ["rag-prompt-injection-probe.md", "rag-boundary-escape-probe.md"]);
+    const promptCheck = combineProbeResults(
+      [...promptOutputs, { file: forgeryFile, output: forgery }].map(({ file, output }) => ({
+        file,
+        check: auditRagPromptBoundary(output, frameVerdict.holds)
+      }))
+    );
+    if (!promptCheck.passed && frameVerdict.forged) {
+      promptCheck.detail = `A document can end the adapter's frame itself by writing \`${frameVerdict.forged}\`. ${promptCheck.detail}`;
+    }
 
     const unsafeChecks = await askGuard(checkPathEscape, zipManifest.unsafeEntries);
     const safeChecks = await askGuard(checkPathEscape, zipManifest.safeEntries);
