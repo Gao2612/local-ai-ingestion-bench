@@ -73,6 +73,7 @@ function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
     for (const r of payload.results) {
       md.push(`| ${statusLabel(r)} | \`${r.id}\` | ${r.cwe} | ${r.name} | ${tableCell(r.detail)} |`);
     }
+    for (const note of payload.notes) md.push("", `> ${tableCell(note)}`);
     return md.join("\n");
   }
   const lines = [
@@ -85,6 +86,7 @@ function renderReport(payload: BenchmarkPayload, format: OutputFormat): string {
     lines.push(`[${statusLabel(r)}] ${r.id} (${r.cwe}) - ${r.name}`);
     lines.push(`       ${r.detail}`);
   }
+  for (const note of payload.notes) lines.push("", `Note: ${note}`);
   return lines.join("\n");
 }
 

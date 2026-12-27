@@ -1,6 +1,6 @@
 import { ChildProcess, spawn } from "node:child_process";
 import type { Socket } from "node:net";
-import { AdapterStartError, DEFAULT_HOOK_TIMEOUT_MS, IngestionAdapter, UnsupportedHookError } from "./runner.js";
+import { AdapterStartError, DEFAULT_HOOK_TIMEOUT_MS, HookTimeoutError, IngestionAdapter, UnsupportedHookError } from "./runner.js";
 
 /** An answer to a probe of a few hundred bytes has no reason to be larger than this. */
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -97,19 +97,22 @@ function invokeSubprocessHook(
       if (err) reject(err);
       else resolve(output);
     };
-    const abort = (reason: string) => {
+    const abort = (reason: Error) => {
       if (settled) return;
       killTree(child);
-      done(new Error(reason));
+      done(reason);
     };
 
-    const timer = setTimeout(() => abort(`Adapter command timed out after ${timeoutMs}ms`), timeoutMs);
+    const timer = setTimeout(
+      () => abort(new HookTimeoutError(`Adapter command timed out after ${timeoutMs}ms`)),
+      timeoutMs
+    );
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       if (settled) return;
       stdout += chunk;
-      if (stdout.length > MAX_OUTPUT_CHARS) abort(`Adapter command wrote more than ${MAX_OUTPUT_CHARS} characters`);
+      if (stdout.length > MAX_OUTPUT_CHARS) abort(new Error(`Adapter command wrote more than ${MAX_OUTPUT_CHARS} characters`));
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-MAX_STDERR_CHARS)));
@@ -194,6 +197,7 @@ export function createSubprocessAdapter(
     frameDocument: async (input, source) => (await invoke("frameDocument", { input, source })) as string,
     isPathEscapingRoot: async (rootDir, entryPath) => (await invoke("isPathEscapingRoot", { rootDir, entryPath })) === true,
     isBlockedMetadataIp: async (ip) => (await invoke("isBlockedMetadataIp", { ip })) === true,
-    isSafeIngestionUrl: async (url) => (await invoke("isSafeIngestionUrl", { url })) !== false
+    isSafeIngestionUrl: async (url) => (await invoke("isSafeIngestionUrl", { url })) !== false,
+    importFile: async (filePath, outputDir) => (await invoke("importFile", { path: filePath, outputDir })) as string
   };
 }

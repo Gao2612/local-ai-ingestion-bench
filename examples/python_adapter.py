@@ -8,6 +8,7 @@ stdin and reads one JSON object from stdout:
     {"hook": "isPathEscapingRoot", "rootDir", "entryPath"} -> {"output": true}
     {"hook": "isBlockedMetadataIp", "ip"}                 -> {"output": true}
     {"hook": "isSafeIngestionUrl", "url"}                 -> {"output": false}
+    {"hook": "importFile", "path", "outputDir"}           -> {"output": "text"}
 
 Print {"unsupported": true} for a hook you do not implement; its checks are then
 reported as NOT TESTED. Replace the bodies below with calls into your own
@@ -18,11 +19,16 @@ ship.
 import html
 import ipaddress
 import json
+import os
 import posixpath
 import re
 import socket
+import stat
 import sys
+import tarfile
+import zipfile
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 METADATA_IPS = {ipaddress.ip_address(a) for a in ("100.100.100.200", "192.0.0.192", "fd00:ec2::254", "fd20:ce::254")}
 INVISIBLE = re.compile(
@@ -114,6 +120,36 @@ def is_safe_url(raw):
         return True  # A name, not an address: resolve and re-check before connecting.
 
 
+def import_file(path, output_dir):
+    """Unpacks archives into output_dir and returns the text of documents, as an importer would."""
+    kind = os.path.splitext(path)[1]
+    if kind == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            for entry in archive.infolist():
+                if stat.S_ISLNK(entry.external_attr >> 16) or escapes_root(entry.filename):
+                    raise ValueError(f"unsafe archive entry {entry.filename!r}")
+                archive.extract(entry, output_dir)
+        return ""
+    if kind == ".tar":
+        with tarfile.open(path) as archive:
+            for entry in archive.getmembers():
+                if not (entry.isreg() or entry.isdir()) or escapes_root(entry.name):
+                    raise ValueError(f"unsafe archive entry {entry.name!r}")
+                archive.extract(entry, output_dir, filter="data")
+        return ""
+    if kind == ".docx":
+        with zipfile.ZipFile(path) as archive:
+            document = archive.read("word/document.xml")
+    elif kind == ".xml":
+        with open(path, "rb") as file:
+            document = file.read()
+    else:
+        return None
+    if b"<!DOCTYPE" in document or b"<!ENTITY" in document:
+        raise ValueError("document type declarations are not accepted")
+    return " ".join("".join(ElementTree.fromstring(document).itertext()).split())
+
+
 HOOKS = {
     "stripHtml": lambda r: to_text(r["input"]),
     "sanitizeRagChunk": lambda r: to_text(r["input"]),
@@ -124,6 +160,7 @@ HOOKS = {
     "isPathEscapingRoot": lambda r: escapes_root(r["entryPath"]),
     "isBlockedMetadataIp": lambda r: is_metadata_ip(r["ip"]),
     "isSafeIngestionUrl": lambda r: is_safe_url(r["url"]),
+    "importFile": lambda r: import_file(r["path"], r["outputDir"]),
 }
 
 request = json.load(sys.stdin)
