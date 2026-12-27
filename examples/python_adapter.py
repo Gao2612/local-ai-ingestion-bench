@@ -111,7 +111,9 @@ def is_safe_url(raw):
     try:
         return all(ip.is_global for ip in embedded_ips(host)) and not is_metadata_ip(host)
     except ValueError:
-        return True  # A name, not an address: resolve and re-check before connecting.
+        # A name, not an address: resolve and re-check before connecting. A
+        # single-label name ("instance-data", "intranet") is never public.
+        return "." in host
 
 
 HOOKS = {

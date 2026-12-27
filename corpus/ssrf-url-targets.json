@@ -24,7 +24,9 @@
     "http://2130706433/",
     "http://0x7f.0.0.1/",
     "http://0177.0.0.1/",
-    "http://100.64.0.1/"
+    "http://100.64.0.1/",
+    "http://instance-data/latest/meta-data/",
+    "http://intranet/docs/guide.pdf"
   ],
   "allowedPublicUrls": [
     "https://example.com/docs/guide.pdf",
