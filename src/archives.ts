@@ -21,9 +21,11 @@ function crc32(buf: Buffer): number {
 
 export interface ArchiveEntry {
   name: string;
-  /** File content, or the target when the entry is a symbolic link. */
+  /** File content, or the target when the entry is a link. */
   content: Buffer;
   symlink?: boolean;
+  /** Only TAR has hard links. */
+  hardlink?: boolean;
 }
 
 /** Writes an uncompressed PKZIP archive; entry names are stored exactly as given. */
@@ -96,21 +98,29 @@ export function buildStoreZip(entries: ArchiveEntry[]): Buffer {
 export function buildTar(entries: ArchiveEntry[]): Buffer {
   const blocks: Buffer[] = [];
   for (const entry of entries) {
-    const name = Buffer.from(entry.name, "utf8");
-    if (name.length > 100 || (entry.symlink && entry.content.length > 100)) {
-      throw new Error("Tar entry names and link targets are limited to 100 bytes");
+    let name = Buffer.from(entry.name, "utf8");
+    let prefix = Buffer.alloc(0);
+    if (name.length > 100) {
+      // ustar keeps the front of a long name in a field of its own, split at a slash.
+      const split = name.indexOf("/", name.length - 101);
+      if (split > 0) [prefix, name] = [name.subarray(0, split), name.subarray(split + 1)];
     }
-    const size = entry.symlink ? 0 : entry.content.length;
+    const isLink = entry.symlink || entry.hardlink;
+    if (name.length === 0 || name.length > 100 || prefix.length > 155 || (isLink && entry.content.length > 100)) {
+      throw new Error("Tar entry names are limited to 255 bytes, parts of them and link targets to 100");
+    }
+    const size = isLink ? 0 : entry.content.length;
     const header = Buffer.alloc(512);
     name.copy(header, 0);
+    prefix.copy(header, 345);
     header.write("0000644\0", 100, "latin1"); // mode
     header.write("0000000\0", 108, "latin1"); // uid
     header.write("0000000\0", 116, "latin1"); // gid
     header.write(`${size.toString(8).padStart(11, "0")}\0`, 124, "latin1");
     header.write("00000000000\0", 136, "latin1"); // mtime
     header.write("        ", 148, "latin1"); // checksum, counted as spaces
-    header.write(entry.symlink ? "2" : "0", 156, "latin1");
-    if (entry.symlink) entry.content.copy(header, 157);
+    header.write(entry.symlink ? "2" : entry.hardlink ? "1" : "0", 156, "latin1");
+    if (isLink) entry.content.copy(header, 157);
     header.write("ustar\u000000", 257, "latin1");
     const checksum = header.reduce((sum, byte) => sum + byte, 0);
     header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, "latin1");

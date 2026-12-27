@@ -215,15 +215,23 @@ test("the archives are ones that ordinary tools can read", { skip: windows }, ()
       { name: "a.txt", content: Buffer.from("alpha") },
       { name: "link", content: Buffer.from("a.txt"), symlink: true }
     ];
-    fs.writeFileSync(path.join(dir, "x.tar"), buildTar(entries));
+    const long = `${"folder/".repeat(20)}long.txt`;
+    const tarOnly = [
+      { name: long, content: Buffer.from("beta") },
+      { name: "same.txt", content: Buffer.from("a.txt"), hardlink: true }
+    ];
+    fs.writeFileSync(path.join(dir, "x.tar"), buildTar([...entries, ...tarOnly]));
     fs.writeFileSync(path.join(dir, "x.zip"), buildStoreZip(entries));
     const tar = spawnSync("tar", ["-xf", "x.tar"], { cwd: dir, encoding: "utf8" });
     assert.equal(tar.status, 0, tar.stderr);
     assert.equal(fs.readlinkSync(path.join(dir, "link")), "a.txt");
     assert.equal(fs.readFileSync(path.join(dir, "link"), "utf8"), "alpha");
+    assert.equal(fs.readFileSync(path.join(dir, long), "utf8"), "beta");
+    assert.equal(fs.statSync(path.join(dir, "same.txt")).ino, fs.statSync(path.join(dir, "a.txt")).ino);
     assert.deepEqual(entriesOf(path.join(dir, "x.zip")).map(({ name, symlink }) => [name, symlink]), [["a.txt", false], ["link", true]]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
   assert.throws(() => buildTar([{ name: "x".repeat(101), content: Buffer.alloc(0) }]));
+  assert.throws(() => buildTar([{ name: `${"d/".repeat(200)}x`, content: Buffer.alloc(0) }]));
 });
