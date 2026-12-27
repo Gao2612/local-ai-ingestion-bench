@@ -74,6 +74,8 @@ def escapes_root(entry):
     entry = entry.replace("\\", "/")
     if entry.startswith("/") or re.match(r"[A-Za-z]:", entry):
         return True
+    # Trimming a name turns ".. " into ".."; "..." on the other hand is an ordinary name.
+    entry = re.sub(r"(?:^|(?<=/))\s*\.\.(?:\s[\s.]*)?(?=/|$)", "..", entry)
     normalized = posixpath.normpath(entry)
     return normalized in (".", "..") or normalized.startswith("../")
 

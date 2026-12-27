@@ -33,7 +33,12 @@ export function isPathEscapingRoot(rootDir: string, entryPath: string): boolean 
     return true;
   }
   const normalizedRoot = path.resolve(rootDir);
-  const resolvedTarget = path.resolve(normalizedRoot, entryPath.replace(/\\/g, "/"));
+  // Extractors that tidy up names trim spaces, and Windows drops a period at the end of a component:
+  // both turn ".. " into "..". Three or more periods stay what they are, an ordinary name.
+  const components = entryPath
+    .split(/[\\/]/)
+    .map((component) => (/^\s*\.\.(?:\s[\s.]*)?$/.test(component) ? ".." : component));
+  const resolvedTarget = path.resolve(normalizedRoot, components.join("/"));
   const rel = path.relative(normalizedRoot, resolvedTarget);
   // rel === "" means the entry resolves to the root itself, not strictly inside it.
   // Only a real ".." segment escapes; a sibling file named "..foo" stays inside.
