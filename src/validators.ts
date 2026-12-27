@@ -286,6 +286,13 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
   if (net.isIP(host) !== 0 && isNonPublicIp(host)) {
     return false;
   }
+  // A single-label name ("instance-data", "intranet", "metadata") is never a
+  // public host: it resolves through search domains or a cloud metadata
+  // alias on the local network. Public names carry a dot; IP literals are
+  // handled above (an IPv6 literal has colons, not dots).
+  if (net.isIP(host) === 0 && !host.includes(".")) {
+    return false;
+  }
   return true;
 }
 
