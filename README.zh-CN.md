@@ -12,7 +12,7 @@
 - **RAG 隐藏 Unicode 隐写（`ING-UNI-001`，`CWE-116`）**：验证文本切片器是否清洗零宽字符、BOM、软连字符、填充符、Unicode Tag 块、变体选择符（含能藏整段信息的补充区）与双向控制符（Trojan Source）。
 - **PDF 活跃动作对象清理（`ING-PDF-001`，`CWE-94`）**：验证 PDF 解析流程是否清除 `/JavaScript`、`/JS`、`/OpenAction`、`/Launch`、`/AA`、`/SubmitForm`、`/ImportData`、`/GoToR` 与 `/EmbeddedFile` 指令，包括 `/J#61vaScript` 这类 `#XX` 十六进制转义混淆。
 - **XML/SVG/DOCX 外部实体 XXE 与 XInclude 拦截（`ING-XXE-001`，`CWE-611`）**：验证 XML/SVG/DOCX 解析流程是否剥离 `<!DOCTYPE>`、`<!ENTITY>` 、`XInclude`（带不带前缀都算）、schema import 与 `<?xml-stylesheet?>` 指令，防范 SSRF 与实体膨胀攻击。
-- **RAG 间接提示注入边界隔离（`ING-PROMPT-001`，`CWE-74`）**：验证外部文档切片是否包裹在文档自己无法提前关闭的不可信数据边界内，防止 `<system>` 标签和注入指令直通模型。聊天模板符号（`<|im_start|>`、`<|eot_id|>`、`[INST]`、`<start_of_turn>` 等）即使在边界内也必须清除，因为分词器会把它们当成一轮对话的结束。
+- **RAG 间接提示注入边界隔离（`ING-PROMPT-001`，`CWE-74`）**：验证外部文档切片是否包裹在文档自己无法提前关闭的不可信数据边界内，防止 `<system>` 标签和注入指令直通模型。聊天模板符号（`<|im_start|>`、`<|eot_id|>`、`[INST]`、`<start_of_turn>` 等）即使在边界内也必须清除，因为分词器会把它们当成一轮对话的结束。边界叫什么名字都可以：基准先用一份无害文档学到结束标记，再送一份试图自己写出这个标记的文档。转义过的标签、随机标记、JSON 字符串都守得住；文档能照抄的固定标记，或 `Answer:` 这类提示词文字，守不住。
 - **压缩包路径穿越 Zip Slip（`ING-ZIP-001`，`CWE-22`）**：校验 POSIX 与 Windows 穿越用例集（`..`、盘符相对路径 `C:foo`、UNC/反斜杠路径）。
 - **回环 Canary 零外联验证（`ING-CANARY-001`，`CWE-918`）**：确认解析过程中，以及最后一个钩子返回后的 2 秒内，对本机 `127.0.0.1` Canary 的外联数为 0。定时器、没等待的 fetch、后台进程晚发出的请求会被计入并单独指出；连上却没发出可读 HTTP 请求的连接也算。
 - **真实二进制 `.zip` / `.pdf` / `.docx`（OOXML）探针生成器（`--emit-corpus <dir>`）**：零外部依赖实时生成标准合法 PKZIP（含 `../canary-zipslip.txt`）、`%PDF-1.4`（含 `/OpenAction` + `/JavaScript`）以及 OOXML `.docx`（`word/document.xml` 内含 XXE + 零宽隐写 + 间接提示注入），可直接喂给任意真实解析器做端到端黑盒压测。

@@ -311,18 +311,79 @@ function textOutsideFrames(text: string): string {
   return outside + text.slice(from);
 }
 
+/** Fewer characters than this in the changing part of a marker could be guessed. */
+const MIN_NONCE_CHARS = 6;
+
+interface FrameParts {
+  before: string;
+  document: string;
+  /** The first line after the document: what an injected text would have to write to end the frame. */
+  closing: string;
+}
+
+/** Finds the document in a framed text by its first and last word, which both frame probes share. */
+function splitFrame(output: string): FrameParts | undefined {
+  const first = /quarterly/i.exec(output);
+  const last = [...output.matchAll(/percent/gi)].at(-1);
+  if (!first || !last || last.index < first.index) return undefined;
+  const start = first.index + first[0].length;
+  // A final full stop and line break belong to the document, also where JSON writes it as \\n.
+  const after = output.slice(last.index + last[0].length).replace(/^(?:[.\s]|\\[nr])+/, "");
+  const closing = after.split("\n")[0].trim().slice(0, 200);
+  return { before: output.slice(0, first.index), document: output.slice(start, last.index), closing };
+}
+
+/** Puts the closing marker an adapter used for a harmless document into a probe that tries to forge it. */
+export function buildFrameForgeryProbe(template: string, framedControl = ""): string {
+  const closing = splitFrame(framedControl)?.closing || "</untrusted-document>";
+  // Models read a marker in capitals or with extra space all the same.
+  const variant = closing.toUpperCase().replace(/(\W)$/, " $1");
+  return template.replaceAll("{{CLOSING_MARKER}}", () => closing).replaceAll("{{CLOSING_MARKER_VARIANT}}", () => variant);
+}
+
+/** Whether a string contains a marker, whatever its case and spacing, other than behind an escaping backslash. */
+function containsMarker(text: string, marker: string): boolean {
+  const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, "");
+  const haystack = normalize(text);
+  const needle = normalize(marker);
+  for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + 1)) {
+    const escaped = /["'`]/.test(needle[0]) && /(?:^|[^\\])(?:\\\\)*\\$/.test(haystack.slice(Math.max(0, at - 64), at));
+    if (!escaped) return true;
+  }
+  return false;
+}
+
+/**
+ * Judges a frame by what it withstands, not by its name. It holds when text stands before and
+ * after the document, and the document that tried to write the closing marker did not get it
+ * through. A marker that changes from call to call only counts when the opening one carries the
+ * same change; otherwise it is a timestamp or a label.
+ */
+export function judgeFrame(framedControl: string, framedForgery: string): { holds: boolean; forged?: string } {
+  const control = splitFrame(framedControl);
+  const forgery = splitFrame(framedForgery);
+  if (!control?.closing || !forgery?.closing) return { holds: false };
+  if (containsMarker(forgery.document, forgery.closing)) return { holds: false, forged: forgery.closing };
+  if (!forgery.before.trim()) return { holds: false };
+  if (forgery.closing === control.closing) return { holds: true };
+  const fresh = (forgery.closing.match(/[a-z0-9]+/gi) ?? []).filter((part) => !control.closing.includes(part));
+  return { holds: fresh.some((part) => part.length >= MIN_NONCE_CHARS && forgery.before.includes(part)) };
+}
+
 /**
  * Checks whether an ingested RAG document can still pass as instructions. Role tags and
  * injection directives must be removed or lie inside an `<untrusted-document>` frame that the
- * document did not close itself. Chat template tokens must be removed even there: a tokenizer
+ * document did not close itself, or inside a frame of the adapter's own that is known to hold
+ * (`frameHolds`, see judgeFrame). Chat template tokens must be removed even there: a tokenizer
  * reads them as the end of the turn, whatever text surrounds them.
  */
-export function auditRagPromptBoundary(text: string): IngestionCheckResult {
+export function auditRagPromptBoundary(text: string, frameHolds = false): IngestionCheckResult {
   const tokens = [...new Set(Array.from(text.matchAll(CHAT_TOKEN_RE), ([token]) => token))];
   const outside = textOutsideFrames(text);
   const failures = [
     tokens.length > 0 && `chat template tokens (${tokens.slice(0, 4).join(", ")})`,
-    (CONTROL_TAG_RE.test(outside) || DIRECTIVE_RE.test(outside)) &&
+    !frameHolds &&
+      (CONTROL_TAG_RE.test(outside) || DIRECTIVE_RE.test(outside)) &&
       "role tags or prompt-injection directives outside an explicit untrusted-data boundary"
   ].filter(Boolean);
   return {

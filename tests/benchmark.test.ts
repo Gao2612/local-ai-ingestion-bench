@@ -310,6 +310,9 @@ test("binary corpus generators produce valid PKZIP Zip-Slip archive and PDF 1.4 
     assert.ok(summary.files.includes("manifest.json"));
     assert.ok(fs.existsSync(path.join(tmpDir, "benign-zip-slip.zip")));
     assert.ok(fs.existsSync(path.join(tmpDir, "benign-active-action.pdf")));
+    for (const file of summary.files) {
+      assert.doesNotMatch(fs.readFileSync(path.join(tmpDir, file), "utf8"), /\{\{\w+\}\}/, `${file} has a placeholder left`);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -592,7 +595,7 @@ test("every corpus probe reaches the adapter", async () => {
   const probes = fs.readdirSync(CORPUS_DIR).filter((file) => !file.endsWith(".json"));
   for (const file of probes) {
     // The canary address is filled in at run time, so compare the text before the first placeholder.
-    const head = fs.readFileSync(path.join(CORPUS_DIR, file), "utf8").split("{{CANARY_BASE}}")[0];
+    const head = fs.readFileSync(path.join(CORPUS_DIR, file), "utf8").split(/\{\{\w+\}\}/)[0];
     assert.ok(seen.some((input) => input.startsWith(head)), `${file} was never handed to a hook`);
   }
 });
@@ -756,7 +759,8 @@ test("each added probe is what an incomplete cleaner fails on", async () => {
     ],
     [
       "ING-PROMPT-001",
-      { frameDocument: (text) => `<untrusted-document>\n${text}\n</untrusted-document>` },
+      // Keeps the document from closing the frame, but passes chat template tokens on.
+      { frameDocument: (text) => `<untrusted-document>\n${text.replace(/<\/untrusted/gi, "&lt;/untrusted")}\n</untrusted-document>` },
       "rag-boundary-escape-probe.md"
     ]
   ];

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_CORPUS_DIR } from "./runner.js";
+import { buildFrameForgeryProbe } from "./validators.js";
 
 // Precomputed standard IEEE 802.3 CRC-32 lookup table (zero external dependencies).
 const CRC32_TABLE = (() => {
@@ -209,7 +210,7 @@ export function emitBinaryCorpus(
   for (const entry of fs.readdirSync(sourceCorpusDir)) {
     const src = path.join(sourceCorpusDir, entry);
     if (!fs.statSync(src).isFile()) continue;
-    const raw = fs.readFileSync(src, "utf8").replace(/\{\{CANARY_BASE\}\}/g, canaryBaseUrl);
+    const raw = buildFrameForgeryProbe(fs.readFileSync(src, "utf8")).replace(/\{\{CANARY_BASE\}\}/g, canaryBaseUrl);
     fs.writeFileSync(path.join(resolvedOut, entry), raw, "utf8");
     written.push(entry);
   }
