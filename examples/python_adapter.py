@@ -42,7 +42,7 @@ CHAT_TOKEN = re.compile(
     re.I,
 )
 PDF_ACTION = re.compile(
-    r"/(?:JavaScript|JS|OpenAction|Launch|AA|SubmitForm|ImportData|GoTo[RE]|RichMedia|EmbeddedFiles?)\b"
+    r"/(?:JavaScript|JS|OpenAction|Launch|AA|SubmitForm|ResetForm|ImportData|GoTo[RE]|GoTo3DView|URI|Sound|Movie|Hide|Named|SetOCGState|Rendition|Trans|RichMedia|EmbeddedFiles?|XFA)\b"
 )
 
 
