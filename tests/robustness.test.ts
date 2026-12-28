@@ -213,6 +213,12 @@ test("a command that Windows cannot start directly is refused with a way out", {
   }
 });
 
+test("the corpus has the bytes its hash was made from, also after a checkout on Windows", () => {
+  for (const name of fs.readdirSync(corpusDir)) {
+    assert.equal(fs.readFileSync(path.join(corpusDir, name)).includes("\r\n"), false, name);
+  }
+});
+
 test("a background process that keeps stdout open does not hold back the answer", async () => {
   const adapter = node(
     onRequest(`
