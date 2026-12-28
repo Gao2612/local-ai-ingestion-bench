@@ -1,4 +1,4 @@
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, gzipSync } from "node:zlib";
 
 // Precomputed standard IEEE 802.3 CRC-32 lookup table (zero external dependencies).
 const CRC32_TABLE = (() => {
@@ -136,4 +136,11 @@ export function buildTar(entries: ArchiveEntry[]): Buffer {
     if (size > 0) blocks.push(entry.content, Buffer.alloc((512 - (size % 512)) % 512));
   }
   return Buffer.concat([...blocks, Buffer.alloc(1024)]);
+}
+
+/** Writes a compressed TAR archive. `claimedSize` replaces the unpacked size that gzip notes at the end. */
+export function buildTarGz(entries: ArchiveEntry[], claimedSize?: number): Buffer {
+  const packed = gzipSync(buildTar(entries));
+  if (claimedSize !== undefined) packed.writeUInt32LE(claimedSize, packed.length - 4);
+  return packed;
 }

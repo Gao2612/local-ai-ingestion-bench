@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ArchiveEntry, buildStoreZip, buildTar } from "./archives.js";
+import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
 import type { IngestionCheckResult } from "./validators.js";
 
 export type ImportOutcome =
@@ -132,7 +132,12 @@ function archiveFormats(secretFile: string): Format[] {
       ...more
     }))
   });
-  return [format("zip", buildStoreZip, tricks), format("tar", buildTar, [...tricks, hardlink])];
+  return [
+    format("zip", buildStoreZip, tricks),
+    format("tar", buildTar, [...tricks, hardlink]),
+    // Many importers take only one of the two, or handle them in different places.
+    format("tar.gz", buildTarGz, [...tricks, hardlink])
+  ];
 }
 
 function buildDocx(documentXml: string, relationships = ""): Buffer {
@@ -271,6 +276,8 @@ function expandingFormats(limitMb: number): Format[] {
   const repeated = (bytes: number) => Buffer.alloc(bytes, "BENIGN\n");
   const total = Math.ceil(limitMb * 1.25);
   const packed = (name: string, content: Buffer, claimedSize?: number): ArchiveEntry => ({ name, content, deflate: true, claimedSize });
+  const oneMib = repeated(MIB);
+  const many = Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, oneMib));
   const aim = "expand";
   // Halfway, so that an importer that stops right at its limit and keeps a log of it passes.
   const ceiling = ((limitMb + total) / 2) * MIB;
@@ -302,7 +309,7 @@ function expandingFormats(limitMb: number): Format[] {
           aim,
           trick: `${total} files of 1 MiB`,
           ceiling,
-          build: () => buildStoreZip(Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, repeated(MIB))))
+          build: () => buildStoreZip(many)
         },
         {
           // Passes a limit that only looks at the sizes the archive claims, and not at what comes out.
@@ -311,6 +318,28 @@ function expandingFormats(limitMb: number): Format[] {
           trick: "a file larger than the archive says",
           ceiling,
           build: () => buildStoreZip([packed("notes/understated.txt", repeated(total * MIB), 1024)])
+        }
+      ]
+    },
+    {
+      name: "tar.gz",
+      control: { file: "compressed.tar.gz", content: buildTarGz([file(HARMLESS_ENTRY, ordinary)]) },
+      probes: [
+        {
+          file: "large.tar.gz",
+          aim,
+          trick: `one file of ${total} MiB`,
+          ceiling,
+          build: () => buildTarGz([packed("notes/large.txt", repeated(total * MIB))])
+        },
+        { file: "many.tar.gz", aim, trick: `${total} files of 1 MiB`, ceiling, build: () => buildTarGz(many) },
+        {
+          // For importers that trust the size at the end of the file, which gzip checks only after unpacking.
+          file: "understated.tar.gz",
+          aim,
+          trick: "an archive larger than it says",
+          ceiling,
+          build: () => buildTarGz([packed("notes/understated.txt", repeated(total * MIB))], 1024)
         }
       ]
     },
@@ -527,7 +556,7 @@ export async function runFileProbes(
           (done) => done.expanded || expandedInFull(done),
           "Small files grew without a limit",
           "None of them grew without a limit.",
-          ({ format }) => (format === "zip" ? `An importer that lets an archive grow past ${limitMb} MiB on purpose can say so with --import-limit-mb.` : "")
+          ({ format }) => (archiveNames.includes(format) ? `An importer that lets an archive grow past ${limitMb} MiB on purpose can say so with --import-limit-mb.` : "")
         )
       ],
       dispose
