@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -380,6 +381,7 @@ export async function runBenchmark(options?: {
   };
 
   let files: FileProbeRun | undefined;
+  const notes: string[] = [];
   const canary = await startCanaryServer();
   // Each hook gets its own path prefix, so a request can be traced to the hook that was given the URL.
   const withCanary = (hook: TextHook, file: string) =>
@@ -552,6 +554,10 @@ export async function runBenchmark(options?: {
       ...(files && !files.unsupported ? files.finish() : [])
     ];
 
+    if (!files || files.unsupported) {
+      notes.push("Importing real archives and documents was not tested: the adapter has no `importFile` hook.");
+    }
+
     const { score, grade } = computeBenchmarkScore(results);
     const corpus = computeCorpusHash(corpusDir);
     return {
@@ -568,13 +574,12 @@ export async function runBenchmark(options?: {
       passedChecks: results.filter((r) => r.passed).length,
       untestedChecks: results.filter((r) => r.tested === false).length,
       results,
-      notes:
-        files && !files.unsupported
-          ? []
-          : ["Importing real archives and documents was not tested: the adapter has no `importFile` hook."]
+      notes
     };
   } finally {
-    files?.dispose();
+    if (files && !files.dispose()) {
+      notes.push(`Temporary files in ${os.tmpdir()} could not be removed: a process the adapter started still uses them.`);
+    }
     await canary.close();
   }
 }

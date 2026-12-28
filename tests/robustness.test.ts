@@ -8,6 +8,7 @@ import {
   AdapterStartError,
   BenchmarkPayload,
   IngestionAdapter,
+  UnsupportedHookError,
   bypassProxyForLoopback,
   createSubprocessAdapter,
   describeError,
@@ -130,31 +131,91 @@ test("an endless answer is cut off instead of filling memory", async () => {
   await assert.rejects(async () => adapter.stripHtml!("x"), /wrote more than/);
 });
 
-test("a timeout kills the command and what it started, even when they ignore SIGTERM", { skip: process.platform === "win32" }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-timeout-"));
-  try {
-    const pidFile = path.join(dir, "pids");
-    const stubborn = `process.on("SIGTERM", () => {}); require("fs").appendFileSync(${JSON.stringify(pidFile)}, process.pid + "\\n"); setInterval(() => {}, 1000);`;
-    const adapter = node(
-      `${stubborn} require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(stubborn)}], { stdio: "inherit" });`,
-      1_500
-    );
-    await assert.rejects(async () => adapter.stripHtml!("x"), /timed out after 1500ms/);
-    const pids = fs.readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
-    assert.equal(pids.length, 2);
-    const alive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
+const windows = process.platform === "win32";
+const python = windows ? "python" : "python3";
+const hasPython = spawnSync(python, ["-c", "import json"]).status === 0;
+
+test("a timeout kills the command and what it started, even when they ignore SIGTERM", async (t) => {
+  const stubborn = (pidFile: string) =>
+    `process.on("SIGTERM", () => {}); require("fs").appendFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const starters: Record<string, (dir: string) => string[]> = {
+    node: (dir) => [process.execPath, "-e", `require("child_process").spawn(process.execPath, [${JSON.stringify(path.join(dir, "child.cjs"))}], { stdio: "inherit" }); setInterval(() => {}, 1000);`]
+  };
+  // The way .cmd files such as npx run on Windows, and a shell script elsewhere.
+  starters.shell = (dir) => (windows ? ["cmd", "/d", "/c", "node", path.join(dir, "child.cjs")] : ["sh", "-c", `node '${path.join(dir, "child.cjs")}'; true`]);
+  if (hasPython) starters.python = (dir) => [python, "-c", "import subprocess, sys; subprocess.run(['node', sys.argv[1]])", path.join(dir, "child.cjs")];
+  for (const [name, command] of Object.entries(starters)) {
+    await t.test(name, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-timeout-"));
+      const pidFile = path.join(dir, "pids");
+      fs.writeFileSync(path.join(dir, "child.cjs"), stubborn(pidFile));
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          return false;
+        }
         // A killed process nobody has reaped yet still has a pid.
-        return !/^State:\s+Z/m.test(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
-      } catch {
-        return false;
+        const status = `/proc/${pid}/status`;
+        return !(fs.existsSync(status) && /^State:\s+Z/m.test(fs.readFileSync(status, "utf8")));
+      };
+      let pid = 0;
+      try {
+        await assert.rejects(async () => createSubprocessAdapter(command(dir), 2_500).stripHtml!("x"), /timed out after 2500ms/);
+        pid = Number(fs.readFileSync(pidFile, "utf8"));
+        assert.ok(pid > 0);
+        for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+        assert.equal(alive(pid), false);
+      } finally {
+        if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       }
-    };
-    for (let i = 0; i < 40 && pids.some(alive); i++) await new Promise((r) => setTimeout(r, 50));
-    assert.deepEqual(pids.filter(alive), []);
+    });
+  }
+});
+
+test("a command that reads its input in another encoding still gets the document", { skip: !hasPython }, async () => {
+  const code = "import json, sys; print(json.dumps({'output': json.load(sys.stdin)['input']}))";
+  const document = "zero\u200bwidth \u202e \u{e0041} naïve 中文 \ud800";
+  const old = process.env.PYTHONIOENCODING;
+  try {
+    // What Python and .NET read by default on many Windows machines. cp850 turns every byte into
+    // some visible character, so hidden ones looked removed.
+    for (const encoding of [undefined, "cp1252", "cp850"]) {
+      if (encoding) process.env.PYTHONIOENCODING = encoding;
+      const adapter = createSubprocessAdapter([python, "-c", code]);
+      assert.equal(await adapter.sanitizeRagChunk!(document), document, encoding);
+      // An adapter that removes nothing must not look as if it did.
+      const payload = await run({ name: "keeps everything", sanitizeRagChunk: adapter.sanitizeRagChunk });
+      assert.equal(find(payload, "ING-UNI-001").passed, false, encoding);
+    }
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (old === undefined) delete process.env.PYTHONIOENCODING;
+    else process.env.PYTHONIOENCODING = old;
+  }
+});
+
+test("a command that Windows cannot start directly is refused with a way out", { skip: !windows }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-cmd-"));
+  try {
+    const script = path.join(dir, "adapter.cmd");
+    fs.writeFileSync(script, "@echo {\"unsupported\": true}\r\n");
+    for (const command of [script, "npx"]) {
+      await assert.rejects(async () => createSubprocessAdapter([command]).stripHtml!("x"), (err: Error) => {
+        assert.ok(err instanceof AdapterStartError, String(err));
+        assert.match(err.message, /cmd \/c/);
+        return true;
+      });
+    }
+    await assert.rejects(async () => createSubprocessAdapter(["cmd", "/d", "/c", script]).stripHtml!("x"), UnsupportedHookError);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("the corpus has the bytes its hash was made from, also after a checkout on Windows", () => {
+  for (const name of fs.readdirSync(corpusDir)) {
+    assert.equal(fs.readFileSync(path.join(corpusDir, name)).includes("\r\n"), false, name);
   }
 });
 

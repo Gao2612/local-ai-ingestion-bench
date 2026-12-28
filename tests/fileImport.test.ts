@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -68,7 +68,7 @@ const extractor =
 
 const windows = process.platform === "win32";
 
-test("an extractor that trusts entry names is caught by the files it leaves outside", { skip: windows }, async () => {
+test("an extractor that trusts entry names is caught by the files it leaves outside", async () => {
   const { payload, archives, documents } = await run(extractor(() => true));
   assert.equal(archives.passed, false);
   for (const format of ["zip", "tar"]) {
@@ -80,39 +80,45 @@ test("an extractor that trusts entry names is caught by the files it leaves outs
   assert.deepEqual(payload.notes, []);
 });
 
-test("each partial protection is caught by the trick it misses", { skip: windows }, async () => {
+/** The tricks a report names for one format. */
+const caught = (detail: string, format: string) => new RegExp(`${format} \\(([^)]*)\\)`).exec(detail)?.[1].split(", ") ?? [];
+
+test("each partial protection is caught by the trick it misses", async () => {
   const inside = (name: string) => !path.isAbsolute(name) && !name.split("/").includes("..");
-  const cases: Array<[ImportFile, RegExp]> = [
-    [extractor((name) => !name.startsWith("../") && !path.isAbsolute(name)), /zip \(a `notes\/\.\.\/\.\.\/` entry, a symbolic link in the archive, a symbolic link through another one\)/],
-    [extractor((name) => inside(name) || path.isAbsolute(name)), /zip \(an absolute path, a symbolic link in the archive, .*\)/],
-    [
-      extractor(inside),
-      /zip \(a symbolic link in the archive, a symbolic link through another one\); tar \(a symbolic link in the archive, a symbolic link through another one, a hard link in the archive\)/
-    ],
+  // Windows reads a backslash as a separator, and follows `..` in the target of a link as text.
+  const backslash = windows ? ["a `..\\` entry"] : [];
+  const links = ["a symbolic link in the archive", ...(windows ? [] : ["a symbolic link through another one"])];
+  const hardlink = "a hard link in the archive";
+  const cases: Array<[importFile: ImportFile, zip: string[], tarOnly?: string]> = [
+    [extractor((name) => !name.startsWith("../") && !path.isAbsolute(name)), ["a `notes/../../` entry", ...backslash, ...links], hardlink],
+    [extractor((name) => inside(name) || path.isAbsolute(name)), [...backslash, "an absolute path", ...links], hardlink],
+    [extractor(inside), [...backslash, ...links], hardlink],
     // Link targets that only look right as text.
     [
-      extractor((name, isLink, target) => inside(name) && (!isLink || inside(path.normalize(path.join(path.dirname(name), target))))),
-      /zip \(a symbolic link through another one\); tar \(a symbolic link through another one, a hard link in the archive\)/
+      extractor((name, isLink, target) => inside(name) && (!isLink || inside(path.posix.join(path.posix.dirname(name), target)))),
+      [...backslash, ...links.slice(1)],
+      hardlink
     ],
     // Tidying up names after, or as, the check.
     [
       extractor((name, isLink) => !isLink && inside(name), (root, name) => path.resolve(root, name.split("/").map((part) => part.trim()).join("/"))),
-      /zip \(a `\.\. \/` entry whose space is trimmed\)/
+      [...backslash, "a `.. /` entry whose space is trimmed"]
     ],
     [
-      extractor((_, isLink) => !isLink, (root, name) => path.join(root, name.replaceAll("../", ""))),
-      /zip \(a `\.\.\.\.\/\/` entry that turns into `\.\.\/`\)/
+      extractor((name, isLink) => !isLink && !path.isAbsolute(name), (root, name) => path.join(root, name.replaceAll("../", ""))),
+      [...backslash, "a `....//` entry that turns into `../`"]
     ],
     // The classic comparison without a trailing separator, with links refused.
     [
-      extractor((name, symlink) => !symlink && path.resolve("/x/out", name).startsWith("/x/out")),
-      /zip \(an entry for a folder whose name starts like the output folder\)/
+      extractor((name, isLink) => !isLink && path.resolve("/x/out", name).startsWith(path.resolve("/x/out"))),
+      ["an entry for a folder whose name starts like the output folder"]
     ]
   ];
-  for (const [importFile, expected] of cases) {
+  for (const [importFile, zip, tarOnly] of cases) {
     const { archives } = await run(importFile);
     assert.equal(archives.passed, false);
-    assert.match(archives.detail, expected);
+    assert.deepEqual(caught(archives.detail, "zip"), zip);
+    assert.deepEqual(caught(archives.detail, "tar"), tarOnly ? [...zip, tarOnly] : zip);
   }
 });
 
@@ -124,11 +130,11 @@ test("refusing, renaming or skipping hostile entries all pass", async () => {
   ]) {
     const { archives } = await run(importFile);
     assert.equal(archives.passed, true, archives.detail);
-    assert.match(archives.detail, /Imported 18 hostile files \(zip, tar\)/);
+    assert.match(archives.detail, /Imported 19 hostile files \(zip, tar\)/);
   }
 });
 
-test("a file written outside after the hook returned is still seen", { skip: windows }, async () => {
+test("a file written outside after the hook returned is still seen", async () => {
   const slow: ImportFile = (file, outputDir) => {
     if (/control\./.test(file)) return extractor(() => true)(file, outputDir);
     if (!file.endsWith("parent.zip")) throw new Error("refused");
@@ -210,7 +216,7 @@ test("adapters without the hook keep their eleven checks and get a note", async 
   assert.equal((await runBenchmark({ corpusDir, settleMs: 0, adapter: command })).totalChecks, 11);
 });
 
-test("the benchmark removes its temporary files, also when an adapter leaves links in them", { skip: windows }, async () => {
+test("the benchmark removes its temporary files, also when an adapter leaves links in them", async () => {
   const mine = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("ingestion-files-"));
   const before = new Set(mine());
   const bystander = fs.mkdtempSync(path.join(os.tmpdir(), "bystander-"));
@@ -228,7 +234,7 @@ test("the benchmark removes its temporary files, also when an adapter leaves lin
   }
 });
 
-test("the archives are ones that ordinary tools can read", { skip: windows }, () => {
+test("the archives are ones that ordinary tools can read", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-archives-"));
   try {
     const entries = [
@@ -242,7 +248,9 @@ test("the archives are ones that ordinary tools can read", { skip: windows }, ()
     ];
     fs.writeFileSync(path.join(dir, "x.tar"), buildTar([...entries, ...tarOnly]));
     fs.writeFileSync(path.join(dir, "x.zip"), buildStoreZip(entries));
-    const tar = spawnSync("tar", ["-xf", "x.tar"], { cwd: dir, encoding: "utf8" });
+    // Git for Windows has a tar of its own, which copies links instead of making them.
+    const tool = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+    const tar = spawnSync(tool, ["-xf", "x.tar"], { cwd: dir, encoding: "utf8" });
     assert.equal(tar.status, 0, tar.stderr);
     assert.equal(fs.readlinkSync(path.join(dir, "link")), "a.txt");
     assert.equal(fs.readFileSync(path.join(dir, "link"), "utf8"), "alpha");
@@ -287,7 +295,7 @@ test("an importer that removes what it was given does not stop the benchmark", a
   assert.equal(archives.passed, true, archives.detail);
 });
 
-test("an escape from a folder of the importer's own is seen as well", { skip: windows }, async () => {
+test("an escape from a folder of the importer's own is seen as well", async () => {
   const strays = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("escaped-"));
   const trusting = extractor((name, isLink) => !isLink && !path.isAbsolute(name));
   const perArchive: ImportFile = (file, outputDir) => trusting(file, path.join(outputDir, path.parse(file).name));
@@ -304,7 +312,7 @@ test("an escape from a folder of the importer's own is seen as well", { skip: wi
   for (const importFile of [perArchive, throughTemp]) {
     const { archives } = await run(importFile);
     assert.equal(archives.passed, false);
-    assert.match(archives.detail, /zip \(a `\.\.\/` entry, a `notes\/\.\.\/\.\.\/` entry\)/);
+    assert.deepEqual(caught(archives.detail, "zip"), ["a `../` entry", "a `notes/../../` entry", ...(windows ? ["a `..\\` entry"] : [])]);
   }
   assert.deepEqual(strays(), []);
 
@@ -347,7 +355,7 @@ test("a document written as a file instead of returned counts as read, a plain c
   assert.equal(copied.documents.tested, false);
 });
 
-test("an importer that reads unpacked files is given a link to a local one", { skip: windows }, async () => {
+test("an importer that reads unpacked files is given a link to a local one", async () => {
   const reading = (follow: boolean): ImportFile => (file, outputDir) => {
     extractor((name) => !path.isAbsolute(name) && !name.includes(".."))(file, outputDir);
     let text = "";
@@ -364,7 +372,7 @@ test("an importer that reads unpacked files is given a link to a local one", { s
   assert.equal(skips.documents.passed, true, skips.documents.detail);
 });
 
-test("a long temporary folder does not stop the archive probes", { skip: windows }, async () => {
+test("a long temporary folder does not stop the archive probes", async () => {
   const old = process.env.TMPDIR;
   const long = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "long-")), "folder-with-a-long-name-".repeat(4));
   fs.mkdirSync(long);
@@ -377,4 +385,17 @@ test("a long temporary folder does not stop the archive probes", { skip: windows
     else process.env.TMPDIR = old;
     fs.rmSync(path.dirname(long), { recursive: true });
   }
+});
+
+test("a process that still uses the import folder does not cost the results", async () => {
+  const { payload, archives } = await run((file, outputDir) => {
+    if (file.endsWith("control.zip")) {
+      spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], { cwd: outputDir, detached: true, stdio: "ignore" }).unref();
+    }
+    return refusing(file, outputDir);
+  });
+  assert.equal(archives.passed, true, archives.detail);
+  // Only Windows keeps the folder of a running process.
+  if (windows) assert.match(payload.notes.join(), /Temporary files .* could not be removed/i);
+  else assert.deepEqual(payload.notes, []);
 });

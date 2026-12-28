@@ -36,3 +36,25 @@ jobs:
           output: "action result/bench.sarif"
       - name: Check the action wrote a clean report
         run: node -e 'const r = JSON.parse(require("fs").readFileSync("action result/bench.sarif")).runs[0]; if (r.results.length) process.exit(1)'
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Run this action with a cross-language adapter command
+        uses: ./
+        with:
+          adapter-cmd: "python './examples/python_adapter.py'"
+          format: "sarif"
+          output: "action result/bench.sarif"
+      - name: Check the action wrote a clean report
+        shell: bash
+        run: node -e 'const r = JSON.parse(require("fs").readFileSync("action result/bench.sarif")).runs[0]; if (r.results.length) process.exit(1)'

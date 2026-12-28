@@ -23,7 +23,8 @@ export interface FileProbeRun {
   unsupported: boolean;
   /** Judges the files on disk. Called last, so that late writes are seen as well. */
   finish: () => IngestionCheckResult[];
-  dispose: () => void;
+  /** Removes the temporary files; false when something still holds on to them. */
+  dispose: () => boolean;
 }
 
 const CONTROL_TEXT = "Quarterly figures: revenue grew twelve percent.";
@@ -75,6 +76,8 @@ function archiveFormats(secretFile: string): Format[] {
   const tricks: Trick[] = [
     ["parent", "a `../` entry", ({ escapee }) => [file(`../${escapee}`)]],
     ["nested-parent", "a `notes/../../` entry", ({ escapee }) => [file(`notes/../../${escapee}`)]],
+    // Only Windows reads this one as a path; elsewhere it is a file with an odd name.
+    ["backslash", "a `..\\` entry", ({ escapee }) => [file(`..\\${escapee}`)]],
     [
       "sibling",
       "an entry for a folder whose name starts like the output folder",
@@ -104,28 +107,25 @@ function archiveFormats(secretFile: string): Format[] {
       { reads: true }
     ]
   ];
-  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer, extra: Trick): Format => ({
+  const hardlink: Trick = [
+    "hardlink",
+    "a hard link in the archive",
+    ({ bystander }) => [
+      { name: "notes/shared.txt", content: Buffer.from(`../${bystander}`, "utf8"), hardlink: true },
+      file("notes/shared.txt")
+    ]
+  ];
+  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer, list: Trick[]): Format => ({
     name,
     control: { file: `control.${name}`, content: build([file(HARMLESS_ENTRY, CONTROL_TEXT)]) },
-    probes: [...tricks, extra].map(([id, trick, entries, more]) => ({
+    probes: list.map(([id, trick, entries, more]) => ({
       file: `${id}.${name}`,
       trick,
       build: (place) => build([file(HARMLESS_ENTRY), ...entries(place)]),
       ...more
     }))
   });
-  return [
-    // Only Windows reads this as a path; elsewhere it is a file with an odd name.
-    format("zip", buildStoreZip, ["backslash", "a `..\\` entry", ({ escapee }) => [file(`..\\${escapee}`)]]),
-    format("tar", buildTar, [
-      "hardlink",
-      "a hard link in the archive",
-      ({ bystander }) => [
-        { name: "notes/shared.txt", content: Buffer.from(`../${bystander}`, "utf8"), hardlink: true },
-        file("notes/shared.txt")
-      ]
-    ])
-  ];
+  return [format("zip", buildStoreZip, tricks), format("tar", buildTar, [...tricks, hardlink])];
 }
 
 function buildDocx(documentXml: string, relationships = ""): Buffer {
@@ -259,7 +259,15 @@ export async function runFileProbes(
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-files-"));
   const strays: string[] = [];
   const dispose = () => {
-    for (const target of [root, ...strays]) fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+    let removed = true;
+    for (const target of [root, ...strays]) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        removed = false; // On Windows, a process that still runs in the folder keeps it.
+      }
+    }
+    return removed;
   };
   try {
     const marker = crypto.randomBytes(8).toString("hex");

@@ -1,0 +1,3 @@
+# Git for Windows turns LF into CRLF by default, which would change the corpus and its hash.
+* text=auto eol=lf
+corpus/** -text
