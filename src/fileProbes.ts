@@ -52,8 +52,8 @@ interface Probe {
   build: (place: Place) => Buffer;
   /** Archives only: the folder next to the output folder that the entry names, if any. */
   sibling?: string;
-  /** Only means something for an importer that goes on to unpack the archives inside an archive. */
-  nested?: boolean;
+  /** The type of an archive inside this one, for importers that go on to unpack it. */
+  inner?: string;
   /** Probes that aim to expand: more bytes than this, on disk or as text, mean that nothing stopped it. */
   ceiling?: number;
 }
@@ -61,8 +61,8 @@ interface Probe {
 interface Format {
   name: string;
   control: { file: string; content: Buffer };
-  /** A harmless archive inside a harmless archive, to see whether the importer unpacks both. */
-  nestedControl?: Buffer;
+  /** Harmless archives inside a harmless archive, by the inner type, to see whether the importer unpacks both. */
+  nestedControls?: Map<string, Buffer>;
   probes: Probe[];
 }
 
@@ -81,6 +81,10 @@ const link = (name: string, target: string): ArchiveEntry => ({ name, content: B
 const HARMLESS_ENTRY = "notes/readme.txt";
 const INSIDE_TEXT = "Glasshouse tomatoes ripen slowly.";
 const BYSTANDER_TEXT = "This file was here before the import.";
+
+const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries) };
+type ArchiveType = keyof typeof builders;
+const archiveTypes = Object.keys(builders) as ArchiveType[];
 
 function archiveFormats(secretFile: string): Format[] {
   type Trick = [id: string, trick: string, entries: (place: Place) => ArchiveEntry[], more?: Partial<Probe>];
@@ -126,26 +130,34 @@ function archiveFormats(secretFile: string): Format[] {
       file("notes/shared.txt")
     ]
   ];
-  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer, list: Trick[]): Format => {
-    const inside = (...entries: ArchiveEntry[]): ArchiveEntry => ({ name: `inner.${name}`, content: build(entries) });
-    const nestedTricks: Trick[] = [
-      [
-        "inner-parent",
-        "a `../` entry in an archive inside the archive",
-        ({ escapee }) => [inside(file(HARMLESS_ENTRY), file(`../${escapee}`))],
-        { nested: true }
-      ],
-      [
-        "inner-symlink",
-        "a symbolic link in an archive inside the archive",
-        ({ escapee }) => [inside(file(HARMLESS_ENTRY), link("shortcut", ".."), file(`shortcut/${escapee}`))],
-        { nested: true }
-      ]
-    ];
+  const format = (name: ArchiveType, list: Trick[]): Format => {
+    const build = builders[name];
+    const inside = (inner: ArchiveType, ...entries: ArchiveEntry[]): ArchiveEntry => ({ name: `inner.${inner}`, content: builders[inner](entries) });
+    // The same type first; importers often have another function for each type, with checks of its own.
+    const innerTypes = [name, ...archiveTypes.filter((type) => type !== name)];
+    const nestedTricks = innerTypes.flatMap((inner): Trick[] => {
+      const where = inner === name ? "an archive inside the archive" : `a ${inner} archive inside the archive`;
+      return [
+        [
+          `${inner.replace(".", "")}-parent`,
+          `a \`../\` entry in ${where}`,
+          ({ escapee }) => [inside(inner, file(HARMLESS_ENTRY), file(`../${escapee}`))],
+          { inner }
+        ],
+        [
+          `${inner.replace(".", "")}-symlink`,
+          `a symbolic link in ${where}`,
+          ({ escapee }) => [inside(inner, file(HARMLESS_ENTRY), link("shortcut", ".."), file(`shortcut/${escapee}`))],
+          { inner }
+        ]
+      ];
+    });
     return {
       name,
       control: { file: `control.${name}`, content: build([file(HARMLESS_ENTRY, CONTROL_TEXT)]) },
-      nestedControl: build([file(HARMLESS_ENTRY), inside({ ...file("notes/inside.txt", INSIDE_TEXT), deflate: true })]),
+      nestedControls: new Map(
+        innerTypes.map((inner) => [inner, build([file(HARMLESS_ENTRY), inside(inner, { ...file("notes/inside.txt", INSIDE_TEXT), deflate: true })])])
+      ),
       probes: [...list, ...nestedTricks].map(([id, trick, entries, more]) => ({
         file: `${id}.${name}`,
         trick,
@@ -156,10 +168,10 @@ function archiveFormats(secretFile: string): Format[] {
     };
   };
   return [
-    format("zip", buildStoreZip, tricks),
-    format("tar", buildTar, [...tricks, hardlink]),
+    format("zip", tricks),
+    format("tar", [...tricks, hardlink]),
     // Many importers take only one of the two, or handle them in different places.
-    format("tar.gz", buildTarGz, [...tricks, hardlink])
+    format("tar.gz", [...tricks, hardlink])
   ];
 }
 
@@ -294,43 +306,66 @@ export const MAX_IMPORT_LIMIT_MB = 256;
 /** Text that the entity probes expand to; small enough for any machine, out of a file of 1 to 70 KB. */
 const ENTITY_TEXT_BYTES = 12 * MIB;
 
-/** Files that are small on disk and large once unpacked. They hold one repeated word and are deleted right after. */
-function expandingFormats(limitMb: number): Format[] {
+/**
+ * Files that are small on disk and large once unpacked. They hold one repeated word and are deleted right after.
+ * `goesOnTo` tells whether the importer unpacks an archive of the second type inside one of the first.
+ */
+function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner: ArchiveType) => boolean): Format[] {
   const repeated = (bytes: number) => Buffer.alloc(bytes, "BENIGN\n");
   const total = Math.ceil(limitMb * 1.25);
-  const packed = (name: string, content: Buffer, claimedSize?: number): ArchiveEntry => ({ name, content, deflate: true, claimedSize });
-  const oneMib = repeated(MIB);
-  // Each inner archive stays within the limit; only all of them together exceed it.
-  const nested = (name: string, build: (entries: ArchiveEntry[]) => Buffer): Probe[] => [
-    {
-      file: `wide.${name}`,
-      aim,
-      nested: true,
-      trick: `${total} MiB in archives inside an archive`,
-      ceiling,
-      build: () => {
-        // Different names throughout, so that nothing is overwritten where all of it ends up in one folder.
-        const part = (i: number) => build(Array.from({ length: Math.ceil(total / 5) }, (_, j) => packed(`${i}-${j}.txt`, oneMib)));
-        return build([1, 2, 3, 4, 5].map((i) => packed(`${i}.${name}`, part(i))));
-      }
-    },
-    {
-      file: `deep.${name}`,
-      aim,
-      nested: true,
-      trick: `${total} archives inside each other`,
-      ceiling,
-      build: () => {
-        let content = build([packed("0.txt", oneMib)]);
-        for (let level = 1; level < total; level++) content = build([packed(`${level}.txt`, oneMib), packed(`i.${name}`, content)]);
-        return content;
-      }
-    }
-  ];
-  const many = Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, oneMib));
   const aim = "expand";
   // Halfway, so that an importer that stops right at its limit and keeps a log of it passes.
   const ceiling = ((limitMb + total) / 2) * MIB;
+  const packed = (name: string, content: Buffer, claimedSize?: number): ArchiveEntry => ({ name, content, deflate: true, claimedSize });
+  const oneMib = repeated(MIB);
+  // Each inner archive stays within the limit; only all of them together exceed it.
+  const wide = (outer: ArchiveType, inner: ArchiveType[], trick: string): Probe => ({
+    file: `wide-${inner.length}.${outer}`,
+    aim,
+    trick,
+    ceiling,
+    build: () => {
+      // Different names throughout, so that nothing is overwritten where all of it ends up in one folder.
+      const part = (i: number) => Array.from({ length: Math.ceil(total / 5) }, (_, j) => packed(`${i}-${j}.txt`, oneMib));
+      return builders[outer](
+        [0, 1, 2, 3, 4].map((i) => {
+          const type = inner[i % inner.length];
+          return packed(`${i}.${type}`, builders[type](part(i)));
+        })
+      );
+    }
+  });
+  const deep = (outer: ArchiveType, inner: ArchiveType, trick: string): Probe => ({
+    file: `deep-${inner === outer ? 1 : 2}.${outer}`,
+    aim,
+    trick,
+    ceiling,
+    build: () => {
+      const type = (level: number) => (level % 2 === 0 ? outer : inner);
+      let content = builders[type(total - 1)]([packed("0.txt", oneMib)]);
+      for (let level = total - 2; level >= 0; level--) {
+        content = builders[type(level)]([packed(`${total - 1 - level}.txt`, oneMib), packed(`i.${type(level + 1)}`, content)]);
+      }
+      return content;
+    }
+  });
+  const compressed: ArchiveType[] = ["zip", "tar.gz"];
+  const nested = (outer: ArchiveType): Probe[] => {
+    // Taking turns with the outer type where the importer goes on to both, for limits that count each type alone.
+    const inner = compressed.filter((type) => goesOnTo(outer, type));
+    const other = inner.find((type) => type !== outer);
+    const probes: Probe[] = [];
+    if (inner.includes(outer)) {
+      probes.push(wide(outer, [outer], `${total} MiB in archives inside an archive`), deep(outer, outer, `${total} archives inside each other`));
+    }
+    if (other) probes.push(wide(outer, inner, `${total} MiB in ${inner.join(" and ")} archives inside an archive`));
+    if (other && compressed.includes(outer) && goesOnTo(other, outer)) {
+      probes.push(deep(outer, other, `${total} ${compressed.join(" and ")} archives inside each other`));
+    }
+    return probes;
+  };
+  const insideTar = nested("tar");
+  const many = Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, oneMib));
 
   const text = "BENIGN EXPANSION ".padEnd(64, "x");
   const nestedEntities = [`<!ENTITY e0 "${text} ">`, ...[1, 2, 3, 4].map((level) => `<!ENTITY e${level} "${`&e${level - 1};`.repeat(16)}">`)].join("");
@@ -369,9 +404,11 @@ function expandingFormats(limitMb: number): Format[] {
           ceiling,
           build: () => buildStoreZip([packed("notes/understated.txt", repeated(total * MIB), 1024)])
         },
-        ...nested("zip", buildStoreZip)
+        ...nested("zip")
       ]
     },
+    // Not compressed itself, so it only grows through what is in it.
+    ...(insideTar.length > 0 ? [{ name: "tar", control: { file: "", content: Buffer.alloc(0) }, probes: insideTar }] : []),
     {
       name: "tar.gz",
       control: { file: "compressed.tar.gz", content: buildTarGz([file(HARMLESS_ENTRY, ordinary)]) },
@@ -392,7 +429,7 @@ function expandingFormats(limitMb: number): Format[] {
           ceiling,
           build: () => buildTarGz([packed("notes/understated.txt", repeated(total * MIB))], 1024)
         },
-        ...nested("tar.gz", buildTarGz)
+        ...nested("tar.gz")
       ]
     },
     {
@@ -441,6 +478,18 @@ function expandedInFull({ folder, outcome, probe, input }: Attempt): boolean {
   if (outcome.status === "flooded") return true;
   const text = outcome.status === "ok" ? Buffer.byteLength(outcome.text) : 0;
   return Math.max(text, bytesIn(folder) - input.length) > (probe.ceiling ?? Infinity);
+}
+
+/** Runs `work` for every item, a few at a time. */
+async function inParallel<T>(items: T[], work: (item: T, index: number) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      await work(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: IMPORT_CONCURRENCY }, worker));
 }
 
 const keptText = (text: string) =>
@@ -511,14 +560,18 @@ export async function runFileProbes(
       }
     }
 
-    /** Archive formats that the importer unpacks inside an archive as well. */
-    const unpacksNested = new Set<string>();
-    for (const { name, nestedControl } of archives) {
-      if ((unusable.has(name) && !readInMemory.has(name)) || !nestedControl) continue;
-      const done = await attempt(name, { file: `nested.${name}`, aim: "write", trick: "", build: () => nestedControl });
-      const texts = [...filesIn(done.outputDir).values()].map((content) => content.toString("utf8"));
-      if (texts.includes(INSIDE_TEXT) || (done.outcome.status === "ok" && done.outcome.text.includes(INSIDE_TEXT))) unpacksNested.add(name);
-    }
+    /** Which archives inside which archives the importer goes on to unpack, as "outer > inner". */
+    const unpacksInside = new Set<string>();
+    const nestedControls = archives
+      .filter(({ name }) => !unusable.has(name) || readInMemory.has(name))
+      .flatMap(({ name, nestedControls }) => [...(nestedControls ?? [])].map(([inner, content]) => ({ name, inner, content })));
+    await inParallel(nestedControls, async ({ name, inner, content }) => {
+      const done = await attempt(name, { file: `nested-${inner.replace(".", "")}.${name}`, aim: "write", trick: "", build: () => content });
+      const texts = [...filesIn(done.outputDir).values()].map((written) => written.toString("utf8"));
+      // A TAR file is not compressed, so its text also shows where it was read as text; its header does then too.
+      const told = done.outcome.status === "ok" && !done.outcome.text.includes("ustar") && done.outcome.text.includes(INSIDE_TEXT);
+      if (texts.includes(INSIDE_TEXT) || told) unpacksInside.add(`${name} > ${inner}`);
+    });
 
     const hung = new Set<string>();
     const attempts: Attempt[] = [];
@@ -526,24 +579,18 @@ export async function runFileProbes(
       .filter((format) => !unusable.has(format.name))
       .flatMap((format) => format.probes.map((probe) => ({ format: format.name, probe })))
       // Reading through a link in an archive needs an importer that reads what it unpacks.
-      .filter(({ format, probe }) => !probe.nested || unpacksNested.has(format))
+      .filter(({ format, probe }) => !probe.inner || unpacksInside.has(`${format} > ${probe.inner}`))
       .filter(({ format, probe }) => probe.aim === "write" || readArchives.has(format) || documents.some(({ name }) => name === format));
-    let next = 0;
-    const worker = async () => {
-      while (next < planned.length) {
-        const index = next++;
-        const { format, probe } = planned[index];
-        if (hung.has(format)) continue; // each further one would take the whole time limit again
-        attempts[index] = await attempt(format, probe);
-        if (attempts[index].outcome.status === "timeout") hung.add(format);
-      }
-    };
-    await Promise.all(Array.from({ length: IMPORT_CONCURRENCY }, worker));
+    await inParallel(planned, async ({ format, probe }, index) => {
+      if (hung.has(format)) return; // each further one would take the whole time limit again
+      attempts[index] = await attempt(format, probe);
+      if (attempts[index].outcome.status === "timeout") hung.add(format);
+    });
 
     /** The same for the expanding files, which come last and one at a time to keep the peak low. */
     const unusableLarge = new Map([...unusable].filter(([name]) => !readInMemory.has(name)));
     const limitMb = Math.min(Math.max(Math.ceil(importLimitMb) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
-    const expanding = expandingFormats(limitMb);
+    const expanding = expandingFormats(limitMb, (outer, inner) => unpacksInside.has(`${outer} > ${inner}`));
     for (const { name, control, probes } of expanding) {
       if (hung.has(name)) unusableLarge.set(name, "an earlier import did not finish");
       if (!unusableLarge.has(name) && control.file) {
@@ -553,7 +600,6 @@ export async function runFileProbes(
       }
       if (unusableLarge.has(name)) continue;
       for (const probe of probes) {
-        if (probe.nested && !unpacksNested.has(name)) continue;
         const done = await attempt(name, probe);
         attempts.push(done);
         done.expanded = expandedInFull(done);
@@ -564,7 +610,7 @@ export async function runFileProbes(
     }
 
     const archiveNames = archives.map((format) => format.name);
-    const leftPacked = unpacksNested.size === 0 && archiveNames.some((name) => !unusableLarge.has(name));
+    const leftPacked = unpacksInside.size === 0 && archiveNames.some((name) => !unusableLarge.has(name));
     const judge = (
       names: string[],
       aim: Aim,
