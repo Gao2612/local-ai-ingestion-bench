@@ -62,7 +62,7 @@ node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif --output bench.sarif
 ```
 
-[`examples/python_adapter.py`](examples/python_adapter.py) 是一份可以直接运行的完整适配器，写明了每个钩子收发的 JSON。没有实现的钩子请回答 `{"unsupported": true}`（会标为 `NOT TESTED`）；三个守卫类钩子必须返回 JSON 布尔值。
+[`examples/python_adapter.py`](examples/python_adapter.py) 是一份可以直接运行的完整适配器，写明了每个钩子收发的 JSON。没有实现的钩子请回答 `{"unsupported": true}`（会标为 `NOT TESTED`）；三个守卫类钩子必须返回 JSON 布尔值。请求是纯 ASCII，非 ASCII 字符写成 `\uXXXX`，所以不管控制台用什么编码，读到的内容都一样；回答请用 UTF-8 或同样的转义。Windows 上请用 `python` 代替 `python3`，`npx` 这类 `.cmd` 文件要通过 `cmd /c` 启动。
 
 `importFile(filePath, outputDir)` 测的是导入器实际做了什么，而不是它说自己会怎么做。文档就返回文本，压缩包就解到 `outputDir`，要拒收就抛错。导入器自己在 `outputDir` 旁边写日志、锁文件或工作目录没有关系，只有文件真的落到恶意条目所指的位置才算越界。某种格式如果连无害文件都导入不了，会列为未测试。它带来的两项检查只在有这个钩子时才计入，没有这个钩子的适配器分数不变。
 

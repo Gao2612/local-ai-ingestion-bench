@@ -62,7 +62,7 @@ node dist/cli.js --adapter ./my-adapter.mjs --format sarif --output bench.sarif
 node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif --output bench.sarif
 ```
 
-[`examples/python_adapter.py`](examples/python_adapter.py) is a complete, runnable adapter that documents the JSON for every hook. Answer `{"unsupported": true}` for hooks you do not implement (reported as `NOT TESTED`), and use JSON booleans for the three guard hooks.
+[`examples/python_adapter.py`](examples/python_adapter.py) is a complete, runnable adapter that documents the JSON for every hook. Answer `{"unsupported": true}` for hooks you do not implement (reported as `NOT TESTED`), and use JSON booleans for the three guard hooks. The request is plain ASCII with `\uXXXX` escapes, so it reads the same in any console encoding; answer in UTF-8 or with escapes as well. On Windows, write `python` instead of `python3`, and start `.cmd` files such as `npx` through `cmd /c`.
 
 `importFile(filePath, outputDir)` is the way to test what your importer really does instead of what it says it would do. Return the text of a document, or unpack an archive into `outputDir`; throw to refuse a file. Log files, locks or working folders of your own next to `outputDir` are fine; only a file that lands where a hostile entry pointed counts as an escape. Formats that fail on a harmless file first are listed as not tested. The two checks it adds only count when the hook exists, so adapters without it keep their score.
 

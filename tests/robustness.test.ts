@@ -130,6 +130,31 @@ test("an endless answer is cut off instead of filling memory", async () => {
   await assert.rejects(async () => adapter.stripHtml!("x"), /wrote more than/);
 });
 
+const windows = process.platform === "win32";
+const python = windows ? "python" : "python3";
+const hasPython = spawnSync(python, ["-c", "import json"]).status === 0;
+
+test("a command that reads its input in another encoding still gets the document", { skip: !hasPython }, async () => {
+  const code = "import json, sys; print(json.dumps({'output': json.load(sys.stdin)['input']}))";
+  const document = "zero\u200bwidth \u202e \u{e0041} naïve 中文 \ud800";
+  const old = process.env.PYTHONIOENCODING;
+  try {
+    // What Python and .NET read by default on many Windows machines. cp850 turns every byte into
+    // some visible character, so hidden ones looked removed.
+    for (const encoding of [undefined, "cp1252", "cp850"]) {
+      if (encoding) process.env.PYTHONIOENCODING = encoding;
+      const adapter = createSubprocessAdapter([python, "-c", code]);
+      assert.equal(await adapter.sanitizeRagChunk!(document), document, encoding);
+      // An adapter that removes nothing must not look as if it did.
+      const payload = await run({ name: "keeps everything", sanitizeRagChunk: adapter.sanitizeRagChunk });
+      assert.equal(find(payload, "ING-UNI-001").passed, false, encoding);
+    }
+  } finally {
+    if (old === undefined) delete process.env.PYTHONIOENCODING;
+    else process.env.PYTHONIOENCODING = old;
+  }
+});
+
 test("a timeout kills the command and what it started, even when they ignore SIGTERM", { skip: process.platform === "win32" }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bench-timeout-"));
   try {

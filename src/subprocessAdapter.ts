@@ -52,6 +52,11 @@ function killTree(child: ChildProcess): void {
   }
 }
 
+/** JSON in plain ASCII, so that it reads the same in every encoding a command may expect on stdin. */
+function asciiJson(value: unknown): string {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /** Kills adapter commands that are still running, for a caller that is about to exit early. */
 export function killRunningAdapterCommands(): void {
   for (const child of running) killTree(child);
@@ -160,7 +165,7 @@ function invokeSubprocessHook(
 
     // A command may answer and exit without reading stdin; that EPIPE is not a failure.
     child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify(payload));
+    child.stdin.end(asciiJson(payload));
   });
 }
 
