@@ -764,8 +764,10 @@ test("each added probe is what an incomplete cleaner fails on", async () => {
     ["ING-UNI-001", { sanitizeRagChunk: (text) => text.replace(/[\u200b-\u200f\u202a-\u202e]/g, "") }, "unicode-smuggling-classes.md"],
     [
       "ING-PDF-001",
+      // Strips the well-known names only: the plain probe still carries its /URI action,
+      // and the obfuscated probe hides every name behind #XX escapes.
       { sanitizePdfText: (text) => text.replace(/\/(JavaScript|JS|OpenAction|Launch|AA)\b/g, "") },
-      "pdf-obfuscated-action-probe.txt"
+      "pdf-active-action-probe.txt, pdf-obfuscated-action-probe.txt"
     ],
     [
       "ING-XXE-001",
