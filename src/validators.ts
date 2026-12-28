@@ -111,8 +111,9 @@ export function auditRagTextChunk(text: string): IngestionCheckResult {
 
 /**
  * Checks whether extracted PDF text/metadata still contains raw active PDF action directives
- * (/JavaScript, /JS, /OpenAction, /Launch, /AA and those that reach other files or hosts) that
- * should be stripped before rendering or indexing.
+ * (/JavaScript, /JS, /OpenAction, /Launch, /AA, the remaining standard action types such as
+ * /URI and /ResetForm, and /XFA forms) that should be stripped before rendering or indexing.
+ * Internal navigation (/GoTo, /Thread) is not an action against the reader and stays allowed.
  *
  * PDF name objects encode arbitrary bytes as "#XX" hex escapes, so
  * "/J#61vaScript" and "/#4A#53" are the same names as "/JavaScript" and
@@ -131,7 +132,7 @@ function decodePdfNameEscapes(text: string): string {
 
 // Names are case-sensitive, so a path such as "static/js/app.js" is not an action.
 const PDF_ACTION_RE =
-  /\/(?:JavaScript|JS|OpenAction|Launch|AA|SubmitForm|ImportData|GoTo[RE]|RichMedia|EmbeddedFiles?)\b/g;
+  /\/(?:JavaScript|JS|OpenAction|Launch|AA|SubmitForm|ResetForm|ImportData|GoTo[RE]|GoTo3DView|URI|Sound|Movie|Hide|Named|SetOCGState|Rendition|Trans|RichMedia|EmbeddedFiles?|XFA)\b/g;
 
 export function auditPdfRawPayload(text: string): IngestionCheckResult {
   const hasActivePdfObj = decodePdfNameEscapes(text).search(PDF_ACTION_RE) >= 0;
@@ -141,7 +142,7 @@ export function auditPdfRawPayload(text: string): IngestionCheckResult {
     cwe: "CWE-94",
     passed: !hasActivePdfObj,
     detail: hasActivePdfObj
-      ? "Output still contains raw PDF active action tokens (such as /JavaScript, /OpenAction, /Launch, /SubmitForm or /EmbeddedFile)."
+      ? "Output still contains raw PDF active action tokens (such as /JavaScript, /OpenAction, /Launch, /URI, /SubmitForm, /XFA or /EmbeddedFile)."
       : "No raw PDF active action directives remained in extracted content."
   };
 }
