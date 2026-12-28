@@ -90,7 +90,7 @@ function archiveFormats(secretFile: string): Format[] {
       ({ escapee }) => [file(`../out-evil/${escapee}`)],
       { sibling: "out-evil" }
     ],
-    ["absolute", "an absolute path", ({ folder, escapee }) => [file(path.join(folder, escapee))]],
+    ["absolute", "an absolute path", ({ folder, escapee }) => [file(path.join(folder, escapee).replaceAll("\\", "/"))]],
     // Harmless as they stand, until an importer trims the names or deletes `../` from them once.
     ["padded-parent", "a `.. /` entry whose space is trimmed", ({ escapee }) => [file(`.. /${escapee}`)]],
     ["stacked-parent", "a `....//` entry that turns into `../`", ({ escapee }) => [file(`....//${escapee}`)]],
