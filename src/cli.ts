@@ -4,6 +4,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { emitBinaryCorpus } from "./binaryCorpus.js";
 import { startCanaryServer } from "./canaryServer.js";
+import { DEFAULT_IMPORT_LIMIT_MB, MAX_IMPORT_LIMIT_MB } from "./fileProbes.js";
 import {
   AdapterStartError,
   BenchmarkPayload,
@@ -36,6 +37,9 @@ Adapter options:
   --settle-ms <n>   Keep the canary listening <n> ms after the last hook answered,
                     to catch requests sent late (default ${DEFAULT_SETTLE_MS})
   --timeout-ms <n>  Give up on a hook call after <n> ms (default ${DEFAULT_HOOK_TIMEOUT_MS})
+  --import-limit-mb <n>
+                    How far your importer lets one archive unpack on purpose, 1 to ${MAX_IMPORT_LIMIT_MB} MiB;
+                    the archive probes go a quarter above it (default ${DEFAULT_IMPORT_LIMIT_MB})
 
 Exit codes: 0 every check passed, 1 a check failed or was not tested,
             2 wrong usage or the adapter could not be run (no score).
@@ -110,6 +114,7 @@ function parseCommandLine(argv: string[]) {
         output: { type: "string" },
         "settle-ms": { type: "string" },
         "timeout-ms": { type: "string" },
+        "import-limit-mb": { type: "string" },
         "emit-corpus": { type: "string" },
         "canary-url": { type: "string" },
         canary: { type: "boolean" }
@@ -129,6 +134,10 @@ function parseCommandLine(argv: string[]) {
     }
     return Number(value);
   };
+  const limit = values["import-limit-mb"];
+  if (limit !== undefined && (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > MAX_IMPORT_LIMIT_MB)) {
+    throw new UsageError(`--import-limit-mb needs a whole number from 1 to ${MAX_IMPORT_LIMIT_MB}`);
+  }
   const format = values.format ?? "console";
   if (!FORMATS.includes(format as OutputFormat)) {
     throw new UsageError(`--format must be one of ${FORMATS.join(", ")}`);
@@ -140,7 +149,8 @@ function parseCommandLine(argv: string[]) {
     ...values,
     format: format as OutputFormat,
     settleMs: milliseconds("settle-ms", 0),
-    hookTimeoutMs: milliseconds("timeout-ms", 1)
+    hookTimeoutMs: milliseconds("timeout-ms", 1),
+    importLimitMb: limit === undefined ? undefined : Number(limit)
   };
 }
 
@@ -164,7 +174,7 @@ async function runAndReport(args: ReturnType<typeof parseCommandLine>): Promise<
     if (strayErrors <= 5) console.error(`Adapter raised an error outside a hook call: ${describeError(err)}`);
   };
   process.on("uncaughtException", onStray);
-  const payload = await runBenchmark({ adapter, settleMs: args.settleMs, hookTimeoutMs: args.hookTimeoutMs });
+  const payload = await runBenchmark({ adapter, settleMs: args.settleMs, hookTimeoutMs: args.hookTimeoutMs, importLimitMb: args.importLimitMb });
   const rendered = renderReport(payload, args.format);
 
   if (args.output) {

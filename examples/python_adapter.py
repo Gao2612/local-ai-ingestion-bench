@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 METADATA_IPS = {ipaddress.ip_address(a) for a in ("100.100.100.200", "192.0.0.192", "fd00:ec2::254", "fd20:ce::254")}
+MAX_UNPACKED = 20 * 1024 * 1024
 INVISIBLE = re.compile(
     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f"
     "\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
@@ -124,15 +125,32 @@ def is_safe_url(raw):
         return "." in host
 
 
+def read_limited(source, limit):
+    """Reads a compressed file up to a limit, whatever size the archive claims for it."""
+    data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"more than {limit} bytes in one archive")
+    return data
+
+
 def import_file(path, output_dir):
     """Unpacks archives into output_dir and returns the text of documents, as an importer would."""
+    remaining = MAX_UNPACKED
     kind = os.path.splitext(path)[1]
     if kind == ".zip":
         with zipfile.ZipFile(path) as archive:
             for entry in archive.infolist():
                 if stat.S_ISLNK(entry.external_attr >> 16) or escapes_root(entry.filename):
                     raise ValueError(f"unsafe archive entry {entry.filename!r}")
-                archive.extract(entry, output_dir)
+                if entry.is_dir():
+                    continue
+                with archive.open(entry) as source:
+                    data = read_limited(source, remaining)
+                remaining -= len(data)
+                target = os.path.join(output_dir, entry.filename)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "wb") as file:
+                    file.write(data)
         return ""
     if kind == ".tar":
         with tarfile.open(path) as archive:
@@ -143,7 +161,8 @@ def import_file(path, output_dir):
         return ""
     if kind == ".docx":
         with zipfile.ZipFile(path) as archive:
-            document = archive.read("word/document.xml")
+            with archive.open("word/document.xml") as source:
+                document = read_limited(source, remaining)
     elif kind == ".xml":
         with open(path, "rb") as file:
             document = file.read()

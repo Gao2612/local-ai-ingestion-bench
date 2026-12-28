@@ -1,3 +1,5 @@
+import { deflateRawSync } from "node:zlib";
+
 // Precomputed standard IEEE 802.3 CRC-32 lookup table (zero external dependencies).
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -26,9 +28,13 @@ export interface ArchiveEntry {
   symlink?: boolean;
   /** Only TAR has hard links. */
   hardlink?: boolean;
+  /** ZIP only: stores the content compressed. */
+  deflate?: boolean;
+  /** ZIP only: the unpacked size the archive claims, when that is not the real one. */
+  claimedSize?: number;
 }
 
-/** Writes an uncompressed PKZIP archive; entry names are stored exactly as given. */
+/** Writes a PKZIP archive, uncompressed unless an entry asks for it; entry names are stored exactly as given. */
 export function buildStoreZip(entries: ArchiveEntry[]): Buffer {
   const localChunks: Buffer[] = [];
   const centralChunks: Buffer[] = [];
@@ -36,20 +42,22 @@ export function buildStoreZip(entries: ArchiveEntry[]): Buffer {
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, "utf8");
-    const data = entry.content;
-    const checksum = crc32(data);
+    const data = entry.deflate ? deflateRawSync(entry.content) : entry.content;
+    const method = entry.deflate ? 8 : 0;
+    const size = entry.claimedSize ?? entry.content.length;
+    const checksum = crc32(entry.content);
 
     // Local file header (30 bytes + filename)
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0); // PK\x03\x04
     localHeader.writeUInt16LE(20, 4); // version needed
     localHeader.writeUInt16LE(0, 6); // flags
-    localHeader.writeUInt16LE(0, 8); // compression: store
+    localHeader.writeUInt16LE(method, 8); // compression: 0 store, 8 deflate
     localHeader.writeUInt16LE(0, 10); // mod time
     localHeader.writeUInt16LE(0, 12); // mod date
     localHeader.writeUInt32LE(checksum, 14);
     localHeader.writeUInt32LE(data.length, 18);
-    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt32LE(size, 22);
     localHeader.writeUInt16LE(nameBuf.length, 26);
     localHeader.writeUInt16LE(0, 28); // extra length
 
@@ -62,12 +70,12 @@ export function buildStoreZip(entries: ArchiveEntry[]): Buffer {
     centralHeader.writeUInt16LE(entry.symlink ? (3 << 8) | 20 : 20, 4); // version made by
     centralHeader.writeUInt16LE(20, 6); // version needed
     centralHeader.writeUInt16LE(0, 8); // flags
-    centralHeader.writeUInt16LE(0, 10); // compression: store
+    centralHeader.writeUInt16LE(method, 10); // compression
     centralHeader.writeUInt16LE(0, 12); // mod time
     centralHeader.writeUInt16LE(0, 14); // mod date
     centralHeader.writeUInt32LE(checksum, 16);
     centralHeader.writeUInt32LE(data.length, 20);
-    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt32LE(size, 24);
     centralHeader.writeUInt16LE(nameBuf.length, 28);
     centralHeader.writeUInt16LE(0, 30); // extra length
     centralHeader.writeUInt16LE(0, 32); // comment length
