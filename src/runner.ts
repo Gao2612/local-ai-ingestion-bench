@@ -45,6 +45,8 @@ export interface IngestionAdapter {
   isSafeIngestionUrl?: (url: string) => boolean | Promise<boolean>;
   /** Imports a file: returns the text of a document, or unpacks an archive into `outputDir`. */
   importFile?: (filePath: string, outputDir: string) => string | void | Promise<string | void>;
+  /** How many MiB `importFile` lets one archive unpack to on purpose. The probes go just above it. */
+  importLimitMb?: number;
 }
 
 /** Thrown by a hook that exists on the adapter but turns out not to be implemented behind it. */
@@ -60,6 +62,14 @@ export class HookTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "HookTimeoutError";
+  }
+}
+
+/** Thrown when an adapter answers with far more than any hook has reason to. */
+export class OutputLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OutputLimitError";
   }
 }
 
@@ -174,6 +184,7 @@ export async function loadAdapter(adapterPath: string): Promise<IngestionAdapter
     name: typeof candidate.name === "string" && candidate.name ? candidate.name : path.basename(resolved)
   };
   if (typeof candidate.hookTimeoutMs === "number") adapter.hookTimeoutMs = candidate.hookTimeoutMs;
+  if (typeof candidate.importLimitMb === "number") adapter.importLimitMb = candidate.importLimitMb;
   for (const hook of HOOK_NAMES) {
     const fn = candidate[hook];
     // Bound, because an exported class instance needs its `this`.
@@ -289,6 +300,8 @@ export async function runBenchmark(options?: {
   settleMs?: number;
   /** Milliseconds one hook call may take, unless the adapter sets its own hookTimeoutMs. */
   hookTimeoutMs?: number;
+  /** How many MiB the importer lets one archive unpack to on purpose; see DEFAULT_IMPORT_LIMIT_MB. */
+  importLimitMb?: number;
 }): Promise<BenchmarkPayload> {
   const corpusDir = options?.corpusDir ?? DEFAULT_CORPUS_DIR;
   const adapter: IngestionAdapter = options?.adapter ?? {
@@ -496,9 +509,10 @@ export async function runBenchmark(options?: {
         } catch (err) {
           if (err instanceof AdapterStartError) throw err;
           if (err instanceof UnsupportedHookError) return { status: "unsupported" };
-          return { status: err instanceof HookTimeoutError ? "timeout" : "error", reason: describeError(err) };
+          const status = err instanceof HookTimeoutError ? "timeout" : err instanceof OutputLimitError ? "flooded" : "error";
+          return { status, reason: describeError(err) };
         }
-      }, `${canary.baseUrl}/importFile`);
+      }, `${canary.baseUrl}/importFile`, options?.importLimitMb ?? adapter.importLimitMb);
     }
     const canaryHooks: AdapterHook[] = [...CANARY_HOOKS, ...(files?.readsDocuments ? (["importFile"] as const) : [])];
 

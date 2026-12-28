@@ -1,7 +1,7 @@
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import type { Socket } from "node:net";
 import path from "node:path";
-import { AdapterStartError, DEFAULT_HOOK_TIMEOUT_MS, HookTimeoutError, IngestionAdapter, UnsupportedHookError } from "./runner.js";
+import { AdapterStartError, DEFAULT_HOOK_TIMEOUT_MS, HookTimeoutError, IngestionAdapter, OutputLimitError, UnsupportedHookError } from "./runner.js";
 
 /** An answer to a probe of a few hundred bytes has no reason to be larger than this. */
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -131,7 +131,7 @@ function invokeSubprocessHook(
     child.stdout.on("data", (chunk: string) => {
       if (settled) return;
       stdout += chunk;
-      if (stdout.length > MAX_OUTPUT_CHARS) abort(new Error(`Adapter command wrote more than ${MAX_OUTPUT_CHARS} characters`));
+      if (stdout.length > MAX_OUTPUT_CHARS) abort(new OutputLimitError(`Adapter command wrote more than ${MAX_OUTPUT_CHARS} characters`));
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-MAX_STDERR_CHARS)));

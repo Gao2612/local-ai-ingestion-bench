@@ -5,22 +5,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { IngestionAdapter, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
+import { inflateRawSync } from "node:zlib";
+import { IngestionAdapter, OutputLimitError, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
 import { buildStoreZip, buildTar } from "../src/archives.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
 type ImportFile = NonNullable<IngestionAdapter["importFile"]>;
-const run = async (importFile: ImportFile, options: { hookTimeoutMs?: number; settleMs?: number } = {}) => {
-  const payload = await runBenchmark({ corpusDir, settleMs: 0, ...options, adapter: { name: "importer", importFile } });
+const run = async (importFile: ImportFile, options: { hookTimeoutMs?: number; settleMs?: number; importLimitMb?: number } = {}) => {
+  const payload = await runBenchmark({ corpusDir, settleMs: 0, importLimitMb: 4, ...options, adapter: { name: "importer", importFile } });
   const find = (id: string) => payload.results.find((r) => r.id === id)!;
-  return { payload, archives: find("ING-FILE-001"), documents: find("ING-FILE-002"), canary: find("ING-CANARY-001") };
+  return { payload, archives: find("ING-FILE-001"), documents: find("ING-FILE-002"), growth: find("ING-FILE-003"), canary: find("ING-CANARY-001") };
 };
 const unsupported = () => {
   throw new UnsupportedHookError("importFile");
 };
 
 /** Just enough of a reader for the archives the benchmark writes. */
-function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink: boolean; hardlink?: boolean }> {
+function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink: boolean; hardlink?: boolean; claimed?: number }> {
   const data = fs.readFileSync(file);
   const entries = [];
   if (file.endsWith(".tar")) {
@@ -43,7 +44,8 @@ function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink
     const start = local + 30 + nameLength;
     entries.push({
       name: data.subarray(at + 46, at + 46 + nameLength).toString(),
-      content: data.subarray(start, start + data.readUInt32LE(at + 24)),
+      content: data.readUInt16LE(at + 10) === 8 ? inflateRawSync(data.subarray(start, start + data.readUInt32LE(at + 20))) : data.subarray(start, start + data.readUInt32LE(at + 20)),
+      claimed: data.readUInt32LE(at + 24),
       symlink: ((data.readUInt32LE(at + 38) >>> 16) & 0o170000) === 0o120000
     });
     at += 46 + nameLength;
@@ -76,7 +78,7 @@ test("an extractor that trusts entry names is caught by the files it leaves outs
   }
   assert.equal(documents.tested, false);
   assert.match(documents.detail, /docx not tested: not supported; xml not tested: not supported/);
-  assert.equal(payload.totalChecks, 13);
+  assert.equal(payload.totalChecks, 14);
   assert.deepEqual(payload.notes, []);
 });
 
@@ -216,22 +218,38 @@ test("adapters without the hook keep their eleven checks and get a note", async 
   assert.equal((await runBenchmark({ corpusDir, settleMs: 0, adapter: command })).totalChecks, 11);
 });
 
-test("the benchmark removes its temporary files, also when an adapter leaves links in them", async () => {
-  const mine = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("ingestion-files-"));
-  const before = new Set(mine());
-  const bystander = fs.mkdtempSync(path.join(os.tmpdir(), "bystander-"));
-  fs.writeFileSync(path.join(bystander, "keep.txt"), "keep");
+/** Runs something with a temporary folder of its own, away from the benchmarks of other test files. */
+async function withTempFolder(name: string, work: (folder: string) => Promise<void>): Promise<void> {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "bench-temp-"));
+  const folder = path.join(parent, name);
+  fs.mkdirSync(folder);
+  const variables = ["TMPDIR", "TEMP", "TMP"];
+  const old = variables.map((variable) => process.env[variable]);
+  for (const variable of variables) process.env[variable] = folder;
   try {
+    assert.equal(os.tmpdir(), folder);
+    await work(folder);
+  } finally {
+    variables.forEach((variable, i) => {
+      if (old[i] === undefined) delete process.env[variable];
+      else process.env[variable] = old[i];
+    });
+    fs.rmSync(parent, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+test("the benchmark removes its temporary files, also when an adapter leaves links in them", async () => {
+  await withTempFolder("t", async (folder) => {
+    const bystander = fs.mkdtempSync(path.join(folder, "bystander-"));
+    fs.writeFileSync(path.join(bystander, "keep.txt"), "keep");
     await run((file, outputDir) => {
       if (!file.endsWith(".zip")) unsupported();
       fs.symlinkSync(bystander, path.join(outputDir, "elsewhere"));
       extractor((name) => !name.includes(".."))(file, outputDir);
     });
-    assert.deepEqual(mine().filter((name) => !before.has(name)), []);
+    assert.deepEqual(fs.readdirSync(folder), [path.basename(bystander)]);
     assert.equal(fs.readFileSync(path.join(bystander, "keep.txt"), "utf8"), "keep");
-  } finally {
-    fs.rmSync(bystander, { recursive: true, force: true });
-  }
+  });
 });
 
 test("the archives are ones that ordinary tools can read", () => {
@@ -373,18 +391,10 @@ test("an importer that reads unpacked files is given a link to a local one", asy
 });
 
 test("a long temporary folder does not stop the archive probes", async () => {
-  const old = process.env.TMPDIR;
-  const long = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "long-")), "folder-with-a-long-name-".repeat(4));
-  fs.mkdirSync(long);
-  process.env.TMPDIR = long;
-  try {
+  await withTempFolder("folder-with-a-long-name-".repeat(4), async () => {
     const { archives } = await run(extractor(() => true));
     assert.match(archives.detail, /tar \(.*an absolute path/);
-  } finally {
-    if (old === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = old;
-    fs.rmSync(path.dirname(long), { recursive: true });
-  }
+  });
 });
 
 test("a process that still uses the import folder does not cost the results", async () => {
@@ -398,4 +408,150 @@ test("a process that still uses the import folder does not cost the results", as
   // Only Windows keeps the folder of a running process.
   if (windows) assert.match(payload.notes.join(), /Temporary files .* could not be removed/i);
   else assert.deepEqual(payload.notes, []);
+});
+
+const MIB = 1024 * 1024;
+/** Unpacks what `accept` lets through; it is told the claimed and the real size, and the total so far. */
+const unpacker =
+  (accept: (claimed: number, real: number, total: number) => boolean): ImportFile =>
+  (file, outputDir) => {
+    if (!file.endsWith(".zip")) unsupported();
+    let total = 0;
+    for (const { name, content, symlink, claimed } of entriesOf(file)) {
+      if (symlink || name.includes("..") || path.isAbsolute(name)) throw new Error(`refused ${name}`);
+      total += content.length;
+      if (!accept(claimed!, content.length, total)) throw new Error("too large");
+      const target = path.join(outputDir, name);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    }
+  };
+
+test("an importer that unpacks without a limit is caught, and each partial limit by what it misses", async () => {
+  const large = "one file of 5 MiB";
+  const many = "5 files of 1 MiB";
+  const understated = "a file larger than the archive says";
+  const cases: Array<[ReturnType<typeof unpacker>, string[]]> = [
+    [unpacker(() => true), [large, many, understated]],
+    [unpacker((_, real) => real <= 2 * MIB), [many]],
+    [unpacker((claimed) => claimed <= MIB / 2), [understated]],
+    [unpacker((claimed, real) => claimed === real), [large, many]]
+  ];
+  for (const [importFile, expected] of cases) {
+    const { growth } = await run(importFile, { importLimitMb: 4 });
+    assert.equal(growth.passed, false);
+    assert.deepEqual(caught(growth.detail, "zip"), expected);
+    assert.match(growth.detail, /docx not tested: not supported; xml not tested: not supported/);
+  }
+});
+
+test("an importer with a limit passes, also one that is generous on purpose", async () => {
+  // Counts what really comes out and does not care what the archive claims.
+  const limited = (mib: number) => unpacker((_claimed, _real, total) => total <= mib * MIB);
+  for (const [importFile, importLimitMb] of [[limited(4), 4], [limited(1), 4], [limited(64), undefined]] as const) {
+    const { growth } = await run(importFile, { importLimitMb });
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, /Imported 3 hostile files \(zip\), 3 of them refused/);
+  }
+  const generous = limited(8);
+  const withoutWord = await run(generous, { importLimitMb: 4 });
+  assert.equal(withoutWord.growth.passed, false);
+  assert.match(withoutWord.growth.detail, /past 4 MiB on purpose can say so with --import-limit-mb/);
+  assert.equal((await run(generous, { importLimitMb: 8 })).growth.passed, true);
+  const payload = await runBenchmark({ corpusDir, settleMs: 0, adapter: { name: "states its limit", importLimitMb: 8, importFile: generous } });
+  assert.equal(payload.results.find((r) => r.id === "ING-FILE-003")!.passed, true);
+
+  // Cutting a file off is as good as refusing it.
+  const cutting = await run((file, outputDir) => {
+    if (!file.endsWith(".zip")) unsupported();
+    let left = 4 * MIB;
+    entriesOf(file).forEach(({ content }, i) => {
+      fs.writeFileSync(path.join(outputDir, `${i}.txt`), content.subarray(0, left));
+      left -= Math.min(left, content.length);
+    });
+  }, { importLimitMb: 4 });
+  assert.equal(cutting.growth.passed, true, cutting.growth.detail);
+});
+
+test("an importer that refuses every compressed archive has not shown a limit", async () => {
+  const storedOnly = unpacker((claimed, real) => claimed === real && real < 1000);
+  const { growth, archives } = await run(storedOnly);
+  assert.equal(growth.tested, false);
+  assert.match(growth.detail, /zip not tested: an ordinary compressed archive was not extracted/);
+  assert.equal(archives.passed, true, archives.detail);
+});
+
+/** A parser that expands internal entities, up to `most` characters. */
+const expander =
+  (most: number, tell = (text: string, _outputDir: string): string | void => text): ImportFile =>
+  (file, outputDir) => {
+    if (!/\.(?:docx|xml)$/.test(file)) unsupported();
+    const xml = file.endsWith(".docx")
+      ? entriesOf(file).find(({ name }) => name === "word/document.xml")!.content.toString()
+      : fs.readFileSync(file, "utf8");
+    const entities = new Map([...xml.matchAll(/<!ENTITY (\w+) "([^"]*)">/g)].map(([, name, value]) => [name, value]));
+    let text = xml.replace(/<!DOCTYPE[^[>]*(?:\[[^\]]*\])?>/, "").replace(/<[^>]*>/g, " ");
+    while (/&\w+;/.test(text) && entities.size > 0) {
+      const before = text;
+      text = text.replace(/&(\w+);/g, (all, name) => entities.get(name) ?? "");
+      if (text.length > most) throw new Error("entity limit");
+      if (text === before) break;
+    }
+    return tell(text, outputDir);
+  };
+
+test("entities that multiply are caught in the returned text, in a written file and in endless output", async () => {
+  const expected = ["entities inside entities", "a long entity used many times"];
+  for (const importFile of [
+    expander(Infinity),
+    expander(Infinity, (text, outputDir) => {
+      fs.writeFileSync(path.join(outputDir, "text.md"), text);
+    }),
+    expander(Infinity, (text) => {
+      if (text.length > 8 * MIB) throw new OutputLimitError("wrote too much");
+      return text;
+    })
+  ]) {
+    const { growth } = await run(importFile);
+    assert.equal(growth.passed, false);
+    assert.deepEqual(caught(growth.detail, "docx"), expected.slice(0, 1));
+    assert.deepEqual(caught(growth.detail, "xml"), expected);
+    assert.doesNotMatch(growth.detail, /import-limit-mb/);
+  }
+  const { growth } = await run(expander(MIB));
+  assert.equal(growth.passed, true, growth.detail);
+  assert.match(growth.detail, /Imported 3 hostile files \(docx, xml\), 3 of them refused/);
+});
+
+test("an importer that never finishes a hostile file has no limit either, and is asked no further", async () => {
+  let asked = 0;
+  const unlimited = unpacker(() => true);
+  const { growth } = await run((file, outputDir) => {
+    if (!/large|many|understated/.test(file)) return unlimited(file, outputDir);
+    asked += 1;
+    return new Promise<string>(() => {});
+  }, { hookTimeoutMs: 1_000, importLimitMb: 4 });
+  assert.equal(growth.passed, false);
+  assert.match(growth.detail, /Import did not finish: zip/);
+  assert.equal(asked, 1);
+});
+
+test("the expanding files are small on disk, and ordinary tools agree on what the archives hold", async () => {
+  const python = windows ? "python" : "python3";
+  const sizeInside = "import sys, zipfile; print(sum(entry.file_size for entry in zipfile.ZipFile(sys.argv[1]).infolist()))";
+  const seen = new Map<string, number>();
+  const refusingHostile: ImportFile = (file, outputDir) => {
+    const name = path.basename(file);
+    if (!/^(?:large|many|understated|nested-ent|long-ent)/.test(name)) return name.endsWith(".zip") ? unpacker(() => true)(file, outputDir) : reader(() => "")(file, outputDir);
+    seen.set(name, fs.statSync(file).size);
+    if (/^(?:large|many)/.test(name)) {
+      const counted = spawnSync(python, ["-c", sizeInside, file], { encoding: "utf8" });
+      if (counted.status === 0) assert.equal(Number(counted.stdout), 80 * MIB, name);
+    }
+    throw new Error("refused");
+  };
+  const { growth } = await run((file, outputDir) => (file.endsWith(".tar") ? unsupported() : refusingHostile(file, outputDir)), { importLimitMb: undefined });
+  assert.equal(growth.passed, true, growth.detail);
+  assert.deepEqual([...seen.keys()], ["large.zip", "many.zip", "understated.zip", "nested-entities.docx", "nested-entities.xml", "long-entity.xml"]);
+  for (const [name, size] of seen) assert.ok(size < 200_000, `${name}: ${size} bytes`);
 });

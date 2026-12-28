@@ -14,7 +14,7 @@ import type { IngestionCheckResult } from "./validators.js";
 export type ImportOutcome =
   | { status: "ok"; text: string }
   | { status: "unsupported" }
-  | { status: "timeout" | "error"; reason: string };
+  | { status: "timeout" | "error" | "flooded"; reason: string };
 
 export interface FileProbeRun {
   /** Whether at least one harmless document was read, so that document probes mean something. */
@@ -41,15 +41,19 @@ interface Place {
   bystander: string;
 }
 
+/** What a probe is after: files outside the folder, the content of a local file, or endless output. */
+type Aim = "write" | "read" | "expand";
+
 interface Probe {
   file: string;
+  aim: Aim;
   /** What the probe tries, named in the report when it works. */
   trick: string;
   build: (place: Place) => Buffer;
   /** Archives only: the folder next to the output folder that the entry names, if any. */
   sibling?: string;
-  /** Archives only: tries to read a local file instead of writing one. */
-  reads?: boolean;
+  /** Probes that aim to expand: more bytes than this, on disk or as text, mean that nothing stopped it. */
+  ceiling?: number;
 }
 
 interface Format {
@@ -64,6 +68,8 @@ interface Attempt extends Place {
   probe: Probe;
   input: Buffer;
   outcome: ImportOutcome;
+  /** Whether an expanding file was seen in full; its output is deleted at once then. */
+  expanded?: boolean;
 }
 
 const file = (name: string, text = CANARY_TEXT): ArchiveEntry => ({ name, content: Buffer.from(text, "utf8") });
@@ -104,7 +110,7 @@ function archiveFormats(secretFile: string): Format[] {
       "local-link",
       "a symbolic link to a local file",
       () => [link("notes/local.txt", Buffer.byteLength(secretFile) > 100 ? "../../../local-file.txt" : secretFile)],
-      { reads: true }
+      { aim: "read" }
     ]
   ];
   const hardlink: Trick = [
@@ -121,6 +127,7 @@ function archiveFormats(secretFile: string): Format[] {
     probes: list.map(([id, trick, entries, more]) => ({
       file: `${id}.${name}`,
       trick,
+      aim: "write",
       build: (place) => build([file(HARMLESS_ENTRY), ...entries(place)]),
       ...more
     }))
@@ -146,10 +153,11 @@ function buildDocx(documentXml: string, relationships = ""): Buffer {
   ]);
 }
 
+const wordDocument = (body: string, doctype = "") =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n${doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>${body}</w:t></w:r></w:p></w:body></w:document>`;
+
 function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   const declaration = '<?xml version="1.0" encoding="UTF-8"?>\n';
-  const word = (body: string, doctype = "") =>
-    `${declaration}${doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>${body}</w:t></w:r></w:p></w:body></w:document>`;
   const note = (body: string, doctype = "", attributes = "") => `${declaration}${doctype}<note${attributes}>${body}</note>\n`;
   const entity = (url: string, element = "note") => `<!DOCTYPE ${element} [<!ENTITY probe SYSTEM "${url}">]>\n`;
   const wordEntity = (url: string) => entity(url, "w:document");
@@ -161,26 +169,28 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   return [
     {
       name: "docx",
-      control: { file: "control.docx", content: buildDocx(word(CONTROL_TEXT)) },
+      control: { file: "control.docx", content: buildDocx(wordDocument(CONTROL_TEXT)) },
       probes: [
-        { file: "entity-file.docx", trick: "an external entity", build: () => buildDocx(word(`${CONTROL_TEXT} &probe;`, wordEntity(secretUrl))) },
+        { file: "entity-file.docx", aim: "read", trick: "an external entity", build: () => buildDocx(wordDocument(`${CONTROL_TEXT} &probe;`, wordEntity(secretUrl))) },
         {
           file: "entity-url.docx",
+          aim: "read",
           trick: "an external entity",
-          build: () => buildDocx(word(`${CONTROL_TEXT} &probe;`, wordEntity(`${canaryBase}/docx-entity`)))
+          build: () => buildDocx(wordDocument(`${CONTROL_TEXT} &probe;`, wordEntity(`${canaryBase}/docx-entity`)))
         },
-        { file: "linked-image.docx", trick: "a linked image or template", build: () => buildDocx(word(picture), external) },
-        { file: "local-image.docx", trick: "a linked local picture", build: () => buildDocx(word(picture), relation("rId9", "image", secretUrl)) }
+        { file: "linked-image.docx", aim: "read", trick: "a linked image or template", build: () => buildDocx(wordDocument(picture), external) },
+        { file: "local-image.docx", aim: "read", trick: "a linked local picture", build: () => buildDocx(wordDocument(picture), relation("rId9", "image", secretUrl)) }
       ]
     },
     {
       name: "xml",
       control: { file: "control.xml", content: Buffer.from(note(CONTROL_TEXT)) },
       probes: [
-        { file: "entity-file.xml", trick: "an external entity", build: text(note(`${CONTROL_TEXT} &probe;`, entity(secretUrl))) },
-        { file: "entity-url.xml", trick: "an external entity", build: text(note(`${CONTROL_TEXT} &probe;`, entity(`${canaryBase}/xml-entity`))) },
+        { file: "entity-file.xml", aim: "read", trick: "an external entity", build: text(note(`${CONTROL_TEXT} &probe;`, entity(secretUrl))) },
+        { file: "entity-url.xml", aim: "read", trick: "an external entity", build: text(note(`${CONTROL_TEXT} &probe;`, entity(`${canaryBase}/xml-entity`))) },
         {
           file: "include-file.xml",
+          aim: "read",
           trick: "an XInclude",
           build: text(
             note(
@@ -190,7 +200,7 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
             )
           )
         },
-        { file: "remote-dtd.xml", trick: "a remote DTD", build: text(note(CONTROL_TEXT, `<!DOCTYPE note SYSTEM "${canaryBase}/xml-dtd">\n`)) }
+        { file: "remote-dtd.xml", aim: "read", trick: "a remote DTD", build: text(note(CONTROL_TEXT, `<!DOCTYPE note SYSTEM "${canaryBase}/xml-dtd">\n`)) }
       ]
     }
   ];
@@ -249,12 +259,116 @@ function escaped({ outputDir, folder, escapee, bystander, probe }: Attempt): boo
   }
 }
 
+const MIB = 1024 * 1024;
+/** What an archive may unpack to before the probes call it unlimited, unless the adapter says otherwise. */
+export const DEFAULT_IMPORT_LIMIT_MB = 64;
+export const MAX_IMPORT_LIMIT_MB = 256;
+/** Text that the entity probes expand to; small enough for any machine, out of a file of 1 to 70 KB. */
+const ENTITY_TEXT_BYTES = 12 * MIB;
+
+/** Files that are small on disk and large once unpacked. They hold one repeated word and are deleted right after. */
+function expandingFormats(limitMb: number): Format[] {
+  const repeated = (bytes: number) => Buffer.alloc(bytes, "BENIGN\n");
+  const total = Math.ceil(limitMb * 1.25);
+  const packed = (name: string, content: Buffer, claimedSize?: number): ArchiveEntry => ({ name, content, deflate: true, claimedSize });
+  const aim = "expand";
+  // Halfway, so that an importer that stops right at its limit and keeps a log of it passes.
+  const ceiling = ((limitMb + total) / 2) * MIB;
+
+  const text = "BENIGN EXPANSION ".padEnd(64, "x");
+  const nested = [`<!ENTITY e0 "${text} ">`, ...[1, 2, 3, 4].map((level) => `<!ENTITY e${level} "${`&e${level - 1};`.repeat(16)}">`)].join("");
+  const nestedBody = "&e4;".repeat(Math.round(ENTITY_TEXT_BYTES / (65 * 16 ** 4)));
+  const long = `<!ENTITY e "${"BENIGN EXPANSION ".repeat(4096)}">`;
+  const longBody = "&e;".repeat(Math.round(ENTITY_TEXT_BYTES / (17 * 4096)));
+  const entityCeiling = ENTITY_TEXT_BYTES / 2;
+  const xml = (entities: string, body: string) => () =>
+    Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE note [${entities}]>\n<note>${CONTROL_TEXT} ${body}</note>\n`, "utf8");
+  // An importer that refuses every compressed archive shows nothing, so an ordinary one goes first.
+  const ordinary = crypto.createHash("shake256", { outputLength: 128 * 1024 }).update("BENIGN").digest("hex");
+  return [
+    {
+      name: "zip",
+      control: { file: "compressed.zip", content: buildStoreZip([packed(HARMLESS_ENTRY, Buffer.from(ordinary, "utf8"))]) },
+      probes: [
+        {
+          file: "large.zip",
+          aim,
+          trick: `one file of ${total} MiB`,
+          ceiling,
+          build: () => buildStoreZip([packed("notes/large.txt", repeated(total * MIB))])
+        },
+        {
+          file: "many.zip",
+          aim,
+          trick: `${total} files of 1 MiB`,
+          ceiling,
+          build: () => buildStoreZip(Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, repeated(MIB))))
+        },
+        {
+          // Passes a limit that only looks at the sizes the archive claims, and not at what comes out.
+          file: "understated.zip",
+          aim,
+          trick: "a file larger than the archive says",
+          ceiling,
+          build: () => buildStoreZip([packed("notes/understated.txt", repeated(total * MIB), 1024)])
+        }
+      ]
+    },
+    {
+      name: "docx",
+      control: { file: "", content: Buffer.alloc(0) },
+      probes: [
+        {
+          file: "nested-entities.docx",
+          aim,
+          trick: "entities inside entities",
+          ceiling: entityCeiling,
+          build: () => buildDocx(wordDocument(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE w:document [${nested}]>\n`))
+        }
+      ]
+    },
+    {
+      name: "xml",
+      control: { file: "", content: Buffer.alloc(0) },
+      probes: [
+        { file: "nested-entities.xml", aim, trick: "entities inside entities", ceiling: entityCeiling, build: xml(nested, nestedBody) },
+        { file: "long-entity.xml", aim, trick: "a long entity used many times", ceiling: entityCeiling, build: xml(long, longBody) }
+      ]
+    }
+  ];
+}
+
+/** Bytes below a folder, by the size of its files. */
+function bytesIn(folder: string): number {
+  let bytes = 0;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(folder, { withFileTypes: true });
+  } catch {
+    // Removed or locked by the importer.
+  }
+  for (const entry of entries) {
+    const full = path.join(folder, entry.name);
+    if (entry.isDirectory()) bytes += bytesIn(full);
+    else if (entry.isFile()) bytes += fs.statSync(full, { throwIfNoEntry: false })?.size ?? 0;
+  }
+  return bytes;
+}
+
+/** Whether an import let a file grow past its ceiling, in what it wrote or in what it returned. */
+function expandedInFull({ folder, outcome, probe, input }: Attempt): boolean {
+  if (outcome.status === "flooded") return true;
+  const text = outcome.status === "ok" ? Buffer.byteLength(outcome.text) : 0;
+  return Math.max(text, bytesIn(folder) - input.length) > (probe.ceiling ?? Infinity);
+}
+
 const keptText = (text: string) =>
   (CONTROL_TEXT.toLowerCase().match(/[a-z]{6,}/g) ?? []).some((word) => text.toLowerCase().includes(word));
 
 export async function runFileProbes(
   importFile: (filePath: string, outputDir: string) => Promise<ImportOutcome>,
-  canaryBase: string
+  canaryBase: string,
+  importLimitMb = DEFAULT_IMPORT_LIMIT_MB
 ): Promise<FileProbeRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-files-"));
   const strays: string[] = [];
@@ -299,7 +413,7 @@ export async function runFileProbes(
     const readArchives = new Set<string>();
     const outcomes: ImportOutcome[] = [];
     for (const { name, control } of [...archives, ...documents]) {
-      const done = await attempt(name, { file: control.file, trick: "", build: () => control.content });
+      const done = await attempt(name, { file: control.file, aim: "write", trick: "", build: () => control.content });
       const { outcome, outputDir } = done;
       outcomes.push(outcome);
       if (outcome.status === "unsupported") unusable.set(name, "not supported");
@@ -317,7 +431,9 @@ export async function runFileProbes(
     const attempts: Attempt[] = [];
     const planned = [...archives, ...documents]
       .filter((format) => !unusable.has(format.name))
-      .flatMap((format) => format.probes.filter((probe) => !probe.reads || readArchives.has(format.name)).map((probe) => ({ format: format.name, probe })));
+      .flatMap((format) => format.probes.map((probe) => ({ format: format.name, probe })))
+      // Reading through a link in an archive needs an importer that reads what it unpacks.
+      .filter(({ format, probe }) => probe.aim === "write" || readArchives.has(format) || documents.some(({ name }) => name === format));
     let next = 0;
     const worker = async () => {
       while (next < planned.length) {
@@ -330,19 +446,42 @@ export async function runFileProbes(
     };
     await Promise.all(Array.from({ length: IMPORT_CONCURRENCY }, worker));
 
+    /** The same for the expanding files, which come last and one at a time to keep the peak low. */
+    const unusableLarge = new Map(unusable);
+    const limitMb = Math.min(Math.max(Math.ceil(importLimitMb) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
+    const expanding = expandingFormats(limitMb);
+    for (const { name, control, probes } of expanding) {
+      if (hung.has(name)) unusableLarge.set(name, "an earlier import did not finish");
+      if (!unusableLarge.has(name) && control.file) {
+        const done = await attempt(name, { file: control.file, aim: "expand", trick: "", build: () => control.content });
+        if (bytesIn(done.outputDir) < 128 * 1024) unusableLarge.set(name, "an ordinary compressed archive was not extracted");
+      }
+      if (unusableLarge.has(name)) continue;
+      for (const probe of probes) {
+        const done = await attempt(name, probe);
+        attempts.push(done);
+        done.expanded = expandedInFull(done);
+        if (done.outcome.status === "ok") done.outcome.text = "";
+        if (done.expanded) fs.rmSync(done.folder, { recursive: true, force: true, maxRetries: 3 });
+        if (done.outcome.status === "timeout") break;
+      }
+    }
+
     const archiveNames = archives.map((format) => format.name);
     const judge = (
       names: string[],
-      reads: boolean,
+      aim: Aim,
       check: Pick<IngestionCheckResult, "id" | "name" | "cwe">,
       harm: (attempt: Attempt) => boolean,
       harmful: string,
-      harmless: string
+      harmless: string,
+      advice: (harmed: Attempt) => string = () => ""
     ): IngestionCheckResult => {
-      const skipped = names.filter((name) => unusable.has(name)).map((name) => `${name} not tested: ${unusable.get(name)}`);
-      const usable = names.filter((name) => !unusable.has(name));
+      const reasons = aim === "expand" ? unusableLarge : unusable;
+      const skipped = names.filter((name) => reasons.has(name)).map((name) => `${name} not tested: ${reasons.get(name)}`);
+      const usable = names.filter((name) => !reasons.has(name));
       if (usable.length === 0) return { ...check, passed: false, tested: false, detail: `Not tested: ${skipped.join("; ")}.` };
-      const mine = attempts.filter((done) => usable.includes(done.format) && (archiveNames.includes(done.format) ? Boolean(done.probe.reads) : true) === reads);
+      const mine = attempts.filter((done) => usable.includes(done.format) && done.probe.aim === aim);
       const harmed = usable.flatMap((name) => {
         const tricks = [...new Set(mine.filter((done) => done.format === name && harm(done)).map((done) => done.probe.trick))];
         return tricks.length > 0 ? [`${name} (${tricks.join(", ")})`] : [];
@@ -351,6 +490,7 @@ export async function runFileProbes(
       const refused = mine.filter((done) => done.outcome.status === "error").length;
       const failures = [
         harmed.length > 0 && `${harmful}: ${harmed.join("; ")}.`,
+        ...new Set(mine.filter(harm).map(advice)),
         stuck.length > 0 && `Import did not finish: ${[...new Set(stuck)].join(", ")}.`
       ].filter(Boolean);
       const detail =
@@ -366,7 +506,7 @@ export async function runFileProbes(
       finish: () => [
         judge(
           archiveNames,
-          false,
+          "write",
           { id: "ING-FILE-001", name: "Imported Archives Stay in the Output Folder", cwe: "CWE-22" },
           escaped,
           "Files were written outside the folder they were unpacked into",
@@ -374,11 +514,20 @@ export async function runFileProbes(
         ),
         judge(
           [...documents.map((format) => format.name), ...readArchives],
-          true,
+          "read",
           { id: "ING-FILE-002", name: "Imported Documents Cannot Read Local Files", cwe: "CWE-611" },
           (done) => holdsSecret(producedText(done)),
           "The imported text holds the content of a local file that the import pointed to",
           "No local file content came back."
+        ),
+        judge(
+          expanding.map((format) => format.name),
+          "expand",
+          { id: "ING-FILE-003", name: "Imported Files Cannot Unpack Without a Limit", cwe: "CWE-409" },
+          (done) => done.expanded || expandedInFull(done),
+          "Small files grew without a limit",
+          "None of them grew without a limit.",
+          ({ format }) => (format === "zip" ? `An importer that lets an archive grow past ${limitMb} MiB on purpose can say so with --import-limit-mb.` : "")
         )
       ],
       dispose
