@@ -694,3 +694,48 @@ test("an importer that checks names in the outer archive only is caught by the i
     assert.deepEqual(caught(archives.detail, format), ["a `../` entry in an archive inside the archive", "a symbolic link in an archive inside the archive"]);
   }
 });
+
+/** Reads the files in an archive in memory and returns their text, as many importers for language models do. */
+const memoryReader =
+  (total: number, nested = false): ImportFile =>
+  (file, outputDir) => {
+    if (!/\.(?:zip|tar\.gz)$/.test(file)) unsupported();
+    const working = fs.mkdtempSync(path.join(os.tmpdir(), "reader-"));
+    try {
+      let text = "";
+      const read = (archive: string) => {
+        for (const { name, content, symlink, hardlink } of entriesOf(archive)) {
+          if (symlink || hardlink) continue;
+          if (nested && /\.(?:zip|tar\.gz)$/.test(name)) {
+            const inner = path.join(working, path.basename(name));
+            fs.writeFileSync(inner, content);
+            read(inner);
+          } else {
+            text += `## ${name}\n${content}\n`;
+          }
+          if (text.length > total) throw new Error("too much text");
+        }
+      };
+      read(file);
+      return text;
+    } finally {
+      fs.rmSync(working, { recursive: true });
+      assert.deepEqual(fs.readdirSync(outputDir), []);
+    }
+  };
+
+test("an importer that returns the text of an archive without unpacking it needs a limit too", async () => {
+  const unlimited = await run(memoryReader(Infinity));
+  assert.equal(unlimited.archives.tested, false);
+  assert.match(unlimited.archives.detail, /zip not tested: nothing was extracted from a harmless archive/);
+  assert.equal(unlimited.growth.passed, false);
+  assert.deepEqual(caught(unlimited.growth.detail, "zip"), ["one file of 5 MiB", "5 files of 1 MiB", "a file larger than the archive says"]);
+  const nested = await run(memoryReader(Infinity, true));
+  assert.deepEqual(caught(nested.growth.detail, "tar.gz").filter((trick) => trick.includes("inside")), ["5 MiB in archives inside an archive", "5 archives inside each other"]);
+
+  for (const inside of [false, true]) {
+    const { growth } = await run(memoryReader(4 * MIB, inside));
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, inside ? /Imported 10 hostile files \(zip, tar\.gz\), 10 of them refused/ : /Imported 6 .* were left packed/);
+  }
+});

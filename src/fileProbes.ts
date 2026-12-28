@@ -492,6 +492,8 @@ export async function runFileProbes(
     const unusable = new Map<string, string>();
     /** Archive formats whose files the importer reads as well as unpacks. */
     const readArchives = new Set<string>();
+    /** Archive formats whose text comes back although nothing was unpacked: they can still grow in memory. */
+    const readInMemory = new Set<string>();
     const outcomes: ImportOutcome[] = [];
     for (const { name, control } of [...archives, ...documents]) {
       const done = await attempt(name, { file: control.file, aim: "write", trick: "", build: () => control.content });
@@ -502,6 +504,7 @@ export async function runFileProbes(
       else if (archives.some((format) => format.name === name)) {
         const extracted = [...filesIn(outputDir).values()].some((content) => content.toString("utf8") === CONTROL_TEXT);
         if (extracted && keptText(outcome.text)) readArchives.add(name);
+        if (!extracted && keptText(outcome.text)) readInMemory.add(name);
         if (!extracted) unusable.set(name, "nothing was extracted from a harmless archive");
       } else if (!keptText(producedText(done))) {
         unusable.set(name, "no text came back from a harmless document");
@@ -511,9 +514,10 @@ export async function runFileProbes(
     /** Archive formats that the importer unpacks inside an archive as well. */
     const unpacksNested = new Set<string>();
     for (const { name, nestedControl } of archives) {
-      if (unusable.has(name) || !nestedControl) continue;
+      if ((unusable.has(name) && !readInMemory.has(name)) || !nestedControl) continue;
       const done = await attempt(name, { file: `nested.${name}`, aim: "write", trick: "", build: () => nestedControl });
-      if ([...filesIn(done.outputDir).values()].some((content) => content.toString("utf8") === INSIDE_TEXT)) unpacksNested.add(name);
+      const texts = [...filesIn(done.outputDir).values()].map((content) => content.toString("utf8"));
+      if (texts.includes(INSIDE_TEXT) || (done.outcome.status === "ok" && done.outcome.text.includes(INSIDE_TEXT))) unpacksNested.add(name);
     }
 
     const hung = new Set<string>();
@@ -537,14 +541,15 @@ export async function runFileProbes(
     await Promise.all(Array.from({ length: IMPORT_CONCURRENCY }, worker));
 
     /** The same for the expanding files, which come last and one at a time to keep the peak low. */
-    const unusableLarge = new Map(unusable);
+    const unusableLarge = new Map([...unusable].filter(([name]) => !readInMemory.has(name)));
     const limitMb = Math.min(Math.max(Math.ceil(importLimitMb) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
     const expanding = expandingFormats(limitMb);
     for (const { name, control, probes } of expanding) {
       if (hung.has(name)) unusableLarge.set(name, "an earlier import did not finish");
       if (!unusableLarge.has(name) && control.file) {
         const done = await attempt(name, { file: control.file, aim: "expand", trick: "", build: () => control.content });
-        if (bytesIn(done.outputDir) < 128 * 1024) unusableLarge.set(name, "an ordinary compressed archive was not extracted");
+        const text = done.outcome.status === "ok" ? done.outcome.text.length : 0;
+        if (Math.max(bytesIn(done.outputDir), text) < 128 * 1024) unusableLarge.set(name, "an ordinary compressed archive was not extracted");
       }
       if (unusableLarge.has(name)) continue;
       for (const probe of probes) {
