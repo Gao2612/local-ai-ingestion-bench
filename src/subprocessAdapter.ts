@@ -1,5 +1,6 @@
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import type { Socket } from "node:net";
+import path from "node:path";
 import { AdapterStartError, DEFAULT_HOOK_TIMEOUT_MS, HookTimeoutError, IngestionAdapter, UnsupportedHookError } from "./runner.js";
 
 /** An answer to a probe of a few hundred bytes has no reason to be larger than this. */
@@ -44,12 +45,25 @@ const running = new Set<ChildProcess>();
 
 function killTree(child: ChildProcess): void {
   try {
-    // The command leads its own process group, so this also reaches what it started.
-    if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
-    else child.kill("SIGKILL");
+    if (process.platform === "win32") {
+      // Windows has no process groups to signal; taskkill follows the tree while its root still runs.
+      const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+      if (child.pid) spawnSync(taskkill, ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true, timeout: 5_000 });
+      child.kill("SIGKILL");
+    } else if (child.pid) {
+      // The command leads its own process group, so this also reaches what it started.
+      process.kill(-child.pid, "SIGKILL");
+    }
   } catch {
     child.kill("SIGKILL");
   }
+}
+
+/** npx and other commands that are .cmd files work in a terminal, but Windows starts them only through cmd. */
+function startHint(code: string | undefined): string {
+  return process.platform === "win32" && ["ENOENT", "EINVAL"].includes(code ?? "")
+    ? '. If it is a .cmd or .bat file, as npx is, start it with "cmd /c"'
+    : "";
 }
 
 /** JSON in plain ASCII, so that it reads the same in every encoding a command may expect on stdin. */
@@ -79,7 +93,7 @@ function invokeSubprocessHook(
         env: bypassProxyForLoopback(process.env)
       });
     } catch (err) {
-      reject(new AdapterStartError(`Cannot start adapter command "${parts[0]}": ${(err as Error).message}`));
+      reject(new AdapterStartError(`Cannot start adapter command "${parts[0]}": ${(err as Error).message}${startHint((err as NodeJS.ErrnoException).code)}`));
       return;
     }
     running.add(child);
@@ -125,9 +139,9 @@ function invokeSubprocessHook(
 
     child.on("error", (err: NodeJS.ErrnoException) =>
       done(
-        ["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR"].includes(err.code ?? "")
+        ["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR", "EINVAL"].includes(err.code ?? "")
           ? new AdapterStartError(
-              `Cannot start adapter command "${parts[0]}": ${err.code === "ENOENT" ? "command not found" : err.message}`
+              `Cannot start adapter command "${parts[0]}": ${err.code === "ENOENT" ? "command not found" : err.message}${startHint(err.code)}`
             )
           : err
       )
