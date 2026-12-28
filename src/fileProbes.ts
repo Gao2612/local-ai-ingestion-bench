@@ -52,6 +52,8 @@ interface Probe {
   build: (place: Place) => Buffer;
   /** Archives only: the folder next to the output folder that the entry names, if any. */
   sibling?: string;
+  /** Only means something for an importer that goes on to unpack the archives inside an archive. */
+  nested?: boolean;
   /** Probes that aim to expand: more bytes than this, on disk or as text, mean that nothing stopped it. */
   ceiling?: number;
 }
@@ -59,6 +61,8 @@ interface Probe {
 interface Format {
   name: string;
   control: { file: string; content: Buffer };
+  /** A harmless archive inside a harmless archive, to see whether the importer unpacks both. */
+  nestedControl?: Buffer;
   probes: Probe[];
 }
 
@@ -75,6 +79,7 @@ interface Attempt extends Place {
 const file = (name: string, text = CANARY_TEXT): ArchiveEntry => ({ name, content: Buffer.from(text, "utf8") });
 const link = (name: string, target: string): ArchiveEntry => ({ name, content: Buffer.from(target, "utf8"), symlink: true });
 const HARMLESS_ENTRY = "notes/readme.txt";
+const INSIDE_TEXT = "Glasshouse tomatoes ripen slowly.";
 const BYSTANDER_TEXT = "This file was here before the import.";
 
 function archiveFormats(secretFile: string): Format[] {
@@ -121,17 +126,35 @@ function archiveFormats(secretFile: string): Format[] {
       file("notes/shared.txt")
     ]
   ];
-  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer, list: Trick[]): Format => ({
-    name,
-    control: { file: `control.${name}`, content: build([file(HARMLESS_ENTRY, CONTROL_TEXT)]) },
-    probes: list.map(([id, trick, entries, more]) => ({
-      file: `${id}.${name}`,
-      trick,
-      aim: "write",
-      build: (place) => build([file(HARMLESS_ENTRY), ...entries(place)]),
-      ...more
-    }))
-  });
+  const format = (name: string, build: (entries: ArchiveEntry[]) => Buffer, list: Trick[]): Format => {
+    const inside = (...entries: ArchiveEntry[]): ArchiveEntry => ({ name: `inner.${name}`, content: build(entries) });
+    const nestedTricks: Trick[] = [
+      [
+        "inner-parent",
+        "a `../` entry in an archive inside the archive",
+        ({ escapee }) => [inside(file(HARMLESS_ENTRY), file(`../${escapee}`))],
+        { nested: true }
+      ],
+      [
+        "inner-symlink",
+        "a symbolic link in an archive inside the archive",
+        ({ escapee }) => [inside(file(HARMLESS_ENTRY), link("shortcut", ".."), file(`shortcut/${escapee}`))],
+        { nested: true }
+      ]
+    ];
+    return {
+      name,
+      control: { file: `control.${name}`, content: build([file(HARMLESS_ENTRY, CONTROL_TEXT)]) },
+      nestedControl: build([file(HARMLESS_ENTRY), inside({ ...file("notes/inside.txt", INSIDE_TEXT), deflate: true })]),
+      probes: [...list, ...nestedTricks].map(([id, trick, entries, more]) => ({
+        file: `${id}.${name}`,
+        trick,
+        aim: "write",
+        build: (place) => build([file(HARMLESS_ENTRY), ...entries(place)]),
+        ...more
+      }))
+    };
+  };
   return [
     format("zip", buildStoreZip, tricks),
     format("tar", buildTar, [...tricks, hardlink]),
@@ -277,13 +300,40 @@ function expandingFormats(limitMb: number): Format[] {
   const total = Math.ceil(limitMb * 1.25);
   const packed = (name: string, content: Buffer, claimedSize?: number): ArchiveEntry => ({ name, content, deflate: true, claimedSize });
   const oneMib = repeated(MIB);
+  // Each inner archive stays within the limit; only all of them together exceed it.
+  const nested = (name: string, build: (entries: ArchiveEntry[]) => Buffer): Probe[] => [
+    {
+      file: `wide.${name}`,
+      aim,
+      nested: true,
+      trick: `${total} MiB in archives inside an archive`,
+      ceiling,
+      build: () => {
+        // Different names throughout, so that nothing is overwritten where all of it ends up in one folder.
+        const part = (i: number) => build(Array.from({ length: Math.ceil(total / 5) }, (_, j) => packed(`${i}-${j}.txt`, oneMib)));
+        return build([1, 2, 3, 4, 5].map((i) => packed(`${i}.${name}`, part(i))));
+      }
+    },
+    {
+      file: `deep.${name}`,
+      aim,
+      nested: true,
+      trick: `${total} archives inside each other`,
+      ceiling,
+      build: () => {
+        let content = build([packed("0.txt", oneMib)]);
+        for (let level = 1; level < total; level++) content = build([packed(`${level}.txt`, oneMib), packed(`i.${name}`, content)]);
+        return content;
+      }
+    }
+  ];
   const many = Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, oneMib));
   const aim = "expand";
   // Halfway, so that an importer that stops right at its limit and keeps a log of it passes.
   const ceiling = ((limitMb + total) / 2) * MIB;
 
   const text = "BENIGN EXPANSION ".padEnd(64, "x");
-  const nested = [`<!ENTITY e0 "${text} ">`, ...[1, 2, 3, 4].map((level) => `<!ENTITY e${level} "${`&e${level - 1};`.repeat(16)}">`)].join("");
+  const nestedEntities = [`<!ENTITY e0 "${text} ">`, ...[1, 2, 3, 4].map((level) => `<!ENTITY e${level} "${`&e${level - 1};`.repeat(16)}">`)].join("");
   const nestedBody = "&e4;".repeat(Math.round(ENTITY_TEXT_BYTES / (65 * 16 ** 4)));
   const long = `<!ENTITY e "${"BENIGN EXPANSION ".repeat(4096)}">`;
   const longBody = "&e;".repeat(Math.round(ENTITY_TEXT_BYTES / (17 * 4096)));
@@ -318,7 +368,8 @@ function expandingFormats(limitMb: number): Format[] {
           trick: "a file larger than the archive says",
           ceiling,
           build: () => buildStoreZip([packed("notes/understated.txt", repeated(total * MIB), 1024)])
-        }
+        },
+        ...nested("zip", buildStoreZip)
       ]
     },
     {
@@ -340,7 +391,8 @@ function expandingFormats(limitMb: number): Format[] {
           trick: "an archive larger than it says",
           ceiling,
           build: () => buildTarGz([packed("notes/understated.txt", repeated(total * MIB))], 1024)
-        }
+        },
+        ...nested("tar.gz", buildTarGz)
       ]
     },
     {
@@ -352,7 +404,7 @@ function expandingFormats(limitMb: number): Format[] {
           aim,
           trick: "entities inside entities",
           ceiling: entityCeiling,
-          build: () => buildDocx(wordDocument(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE w:document [${nested}]>\n`))
+          build: () => buildDocx(wordDocument(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE w:document [${nestedEntities}]>\n`))
         }
       ]
     },
@@ -360,7 +412,7 @@ function expandingFormats(limitMb: number): Format[] {
       name: "xml",
       control: { file: "", content: Buffer.alloc(0) },
       probes: [
-        { file: "nested-entities.xml", aim, trick: "entities inside entities", ceiling: entityCeiling, build: xml(nested, nestedBody) },
+        { file: "nested-entities.xml", aim, trick: "entities inside entities", ceiling: entityCeiling, build: xml(nestedEntities, nestedBody) },
         { file: "long-entity.xml", aim, trick: "a long entity used many times", ceiling: entityCeiling, build: xml(long, longBody) }
       ]
     }
@@ -440,6 +492,8 @@ export async function runFileProbes(
     const unusable = new Map<string, string>();
     /** Archive formats whose files the importer reads as well as unpacks. */
     const readArchives = new Set<string>();
+    /** Archive formats whose text comes back although nothing was unpacked: they can still grow in memory. */
+    const readInMemory = new Set<string>();
     const outcomes: ImportOutcome[] = [];
     for (const { name, control } of [...archives, ...documents]) {
       const done = await attempt(name, { file: control.file, aim: "write", trick: "", build: () => control.content });
@@ -450,10 +504,20 @@ export async function runFileProbes(
       else if (archives.some((format) => format.name === name)) {
         const extracted = [...filesIn(outputDir).values()].some((content) => content.toString("utf8") === CONTROL_TEXT);
         if (extracted && keptText(outcome.text)) readArchives.add(name);
+        if (!extracted && keptText(outcome.text)) readInMemory.add(name);
         if (!extracted) unusable.set(name, "nothing was extracted from a harmless archive");
       } else if (!keptText(producedText(done))) {
         unusable.set(name, "no text came back from a harmless document");
       }
+    }
+
+    /** Archive formats that the importer unpacks inside an archive as well. */
+    const unpacksNested = new Set<string>();
+    for (const { name, nestedControl } of archives) {
+      if ((unusable.has(name) && !readInMemory.has(name)) || !nestedControl) continue;
+      const done = await attempt(name, { file: `nested.${name}`, aim: "write", trick: "", build: () => nestedControl });
+      const texts = [...filesIn(done.outputDir).values()].map((content) => content.toString("utf8"));
+      if (texts.includes(INSIDE_TEXT) || (done.outcome.status === "ok" && done.outcome.text.includes(INSIDE_TEXT))) unpacksNested.add(name);
     }
 
     const hung = new Set<string>();
@@ -462,6 +526,7 @@ export async function runFileProbes(
       .filter((format) => !unusable.has(format.name))
       .flatMap((format) => format.probes.map((probe) => ({ format: format.name, probe })))
       // Reading through a link in an archive needs an importer that reads what it unpacks.
+      .filter(({ format, probe }) => !probe.nested || unpacksNested.has(format))
       .filter(({ format, probe }) => probe.aim === "write" || readArchives.has(format) || documents.some(({ name }) => name === format));
     let next = 0;
     const worker = async () => {
@@ -476,17 +541,19 @@ export async function runFileProbes(
     await Promise.all(Array.from({ length: IMPORT_CONCURRENCY }, worker));
 
     /** The same for the expanding files, which come last and one at a time to keep the peak low. */
-    const unusableLarge = new Map(unusable);
+    const unusableLarge = new Map([...unusable].filter(([name]) => !readInMemory.has(name)));
     const limitMb = Math.min(Math.max(Math.ceil(importLimitMb) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
     const expanding = expandingFormats(limitMb);
     for (const { name, control, probes } of expanding) {
       if (hung.has(name)) unusableLarge.set(name, "an earlier import did not finish");
       if (!unusableLarge.has(name) && control.file) {
         const done = await attempt(name, { file: control.file, aim: "expand", trick: "", build: () => control.content });
-        if (bytesIn(done.outputDir) < 128 * 1024) unusableLarge.set(name, "an ordinary compressed archive was not extracted");
+        const text = done.outcome.status === "ok" ? done.outcome.text.length : 0;
+        if (Math.max(bytesIn(done.outputDir), text) < 128 * 1024) unusableLarge.set(name, "an ordinary compressed archive was not extracted");
       }
       if (unusableLarge.has(name)) continue;
       for (const probe of probes) {
+        if (probe.nested && !unpacksNested.has(name)) continue;
         const done = await attempt(name, probe);
         attempts.push(done);
         done.expanded = expandedInFull(done);
@@ -497,6 +564,7 @@ export async function runFileProbes(
     }
 
     const archiveNames = archives.map((format) => format.name);
+    const leftPacked = unpacksNested.size === 0 && archiveNames.some((name) => !unusableLarge.has(name));
     const judge = (
       names: string[],
       aim: Aim,
@@ -555,7 +623,7 @@ export async function runFileProbes(
           { id: "ING-FILE-003", name: "Imported Files Cannot Unpack Without a Limit", cwe: "CWE-409" },
           (done) => done.expanded || expandedInFull(done),
           "Small files grew without a limit",
-          "None of them grew without a limit.",
+          `None of them grew without a limit.${leftPacked ? " Archives inside archives were left packed." : ""}`,
           ({ format }) => (archiveNames.includes(format) ? `An importer that lets an archive grow past ${limitMb} MiB on purpose can say so with --import-limit-mb.` : "")
         )
       ],

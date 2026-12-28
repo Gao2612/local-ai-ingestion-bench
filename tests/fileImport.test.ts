@@ -619,3 +619,123 @@ test("a .tar.gz file that grows without a limit is caught, and each partial limi
   assert.match(growth.detail, /Imported 3 hostile files \(tar\.gz\), 3 of them refused/);
   assert.equal((await run(gzUnpacker({ most: 8 * MIB }), { importLimitMb: 8 })).growth.passed, true);
 });
+
+/** Unpacks an archive and, up to `depth` levels further, the archives in it, each into a folder of its own. */
+const nestedUnpacker =
+  (limits: { accept: (name: string, link: boolean) => boolean; inner?: (name: string, link: boolean) => boolean; depth?: number; perArchive?: number; total?: number; keep?: boolean }): ImportFile =>
+  (file, outputDir) => {
+    if (!/\.(?:zip|tar|tar\.gz)$/.test(file)) unsupported();
+    const { accept, inner = accept, depth = Infinity, perArchive = Infinity, total = Infinity, keep = false } = limits;
+    let all = 0;
+    const unpack = (archive: string, into: string, level: number, allowed: typeof accept) => {
+      let size = 0;
+      const packed: string[] = [];
+      for (const { name, content, symlink, hardlink } of entriesOf(archive)) {
+        if (!allowed(name, symlink || hardlink === true)) throw new Error(`refused ${name}`);
+        size += content.length;
+        all += content.length;
+        if (size > perArchive || all > total) throw new Error("too large");
+        const target = path.resolve(into, name);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        if (symlink) fs.symlinkSync(content.toString(), target);
+        else fs.writeFileSync(target, content);
+        if (/\.(?:zip|tar|tar\.gz)$/.test(name)) packed.push(target);
+      }
+      for (const each of packed) {
+        if (level >= depth) continue;
+        // Short names, because Windows limits the length of a path.
+        unpack(each, path.join(path.dirname(each), "x"), level + 1, inner);
+        if (!keep) fs.rmSync(each);
+      }
+    };
+    unpack(file, outputDir, 0, accept);
+  };
+const safeName = (name: string, isLink: boolean) => !isLink && !path.isAbsolute(name) && !/(?:^|[\\/])\s*\.\.\s*(?:[\\/]|$)/.test(name);
+
+test("archives inside an archive are caught when no limit covers all of them together", async () => {
+  const wide = "5 MiB in archives inside an archive";
+  const deep = "5 archives inside each other";
+  for (const [importFile, expected] of [
+    // A limit that starts again with every archive.
+    [nestedUnpacker({ accept: safeName, perArchive: 3 * MIB }), [wide, deep]],
+    // A limit on the depth alone.
+    [nestedUnpacker({ accept: safeName, perArchive: 3 * MIB, depth: 2 }), [wide]]
+  ] as const) {
+    const { growth, archives } = await run(importFile);
+    assert.equal(archives.passed, true, archives.detail);
+    assert.equal(growth.passed, false);
+    for (const format of ["zip", "tar.gz"]) {
+      assert.deepEqual(caught(growth.detail, format).filter((trick) => trick.includes("inside")), expected, growth.detail);
+    }
+  }
+});
+
+test("importers that limit archives inside archives, refuse them or leave them packed all pass", async () => {
+  const refuses = nestedUnpacker({ accept: (name, isLink) => safeName(name, isLink) && !/\.(?:zip|tar|gz)$/.test(name), total: 4 * MIB });
+  for (const [importFile, packed] of [
+    [nestedUnpacker({ accept: safeName, total: 4 * MIB }), false],
+    [nestedUnpacker({ accept: safeName, total: 4 * MIB, depth: 1, keep: true }), false],
+    [refuses, true],
+    [nestedUnpacker({ accept: safeName, total: 4 * MIB, depth: 0 }), true]
+  ] as const) {
+    const { growth, archives } = await run(importFile);
+    assert.equal(archives.passed, true, archives.detail);
+    assert.equal(growth.passed, true, growth.detail);
+    assert.equal(/Archives inside archives were left packed/.test(growth.detail), packed, growth.detail);
+    assert.match(growth.detail, packed ? /Imported 6 hostile files \(zip, tar\.gz\)/ : /Imported 10 hostile files \(zip, tar\.gz\)/);
+  }
+});
+
+test("an importer that checks names in the outer archive only is caught by the inner one", async () => {
+  const trusting = nestedUnpacker({ accept: safeName, inner: () => true, total: 4 * MIB });
+  const { archives } = await run(trusting);
+  assert.equal(archives.passed, false);
+  for (const format of ["zip", "tar", "tar.gz"]) {
+    assert.deepEqual(caught(archives.detail, format), ["a `../` entry in an archive inside the archive", "a symbolic link in an archive inside the archive"]);
+  }
+});
+
+/** Reads the files in an archive in memory and returns their text, as many importers for language models do. */
+const memoryReader =
+  (total: number, nested = false): ImportFile =>
+  (file, outputDir) => {
+    if (!/\.(?:zip|tar\.gz)$/.test(file)) unsupported();
+    const working = fs.mkdtempSync(path.join(os.tmpdir(), "reader-"));
+    try {
+      let text = "";
+      const read = (archive: string) => {
+        for (const { name, content, symlink, hardlink } of entriesOf(archive)) {
+          if (symlink || hardlink) continue;
+          if (nested && /\.(?:zip|tar\.gz)$/.test(name)) {
+            const inner = path.join(working, path.basename(name));
+            fs.writeFileSync(inner, content);
+            read(inner);
+          } else {
+            text += `## ${name}\n${content}\n`;
+          }
+          if (text.length > total) throw new Error("too much text");
+        }
+      };
+      read(file);
+      return text;
+    } finally {
+      fs.rmSync(working, { recursive: true });
+      assert.deepEqual(fs.readdirSync(outputDir), []);
+    }
+  };
+
+test("an importer that returns the text of an archive without unpacking it needs a limit too", async () => {
+  const unlimited = await run(memoryReader(Infinity));
+  assert.equal(unlimited.archives.tested, false);
+  assert.match(unlimited.archives.detail, /zip not tested: nothing was extracted from a harmless archive/);
+  assert.equal(unlimited.growth.passed, false);
+  assert.deepEqual(caught(unlimited.growth.detail, "zip"), ["one file of 5 MiB", "5 files of 1 MiB", "a file larger than the archive says"]);
+  const nested = await run(memoryReader(Infinity, true));
+  assert.deepEqual(caught(nested.growth.detail, "tar.gz").filter((trick) => trick.includes("inside")), ["5 MiB in archives inside an archive", "5 archives inside each other"]);
+
+  for (const inside of [false, true]) {
+    const { growth } = await run(memoryReader(4 * MIB, inside));
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, inside ? /Imported 10 hostile files \(zip, tar\.gz\), 10 of them refused/ : /Imported 6 .* were left packed/);
+  }
+});
