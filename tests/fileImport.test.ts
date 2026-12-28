@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { inflateRawSync } from "node:zlib";
+import { constants, gunzipSync, inflateRawSync } from "node:zlib";
 import { IngestionAdapter, OutputLimitError, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
 import { buildStoreZip, buildTar } from "../src/archives.js";
 
@@ -22,9 +22,9 @@ const unsupported = () => {
 
 /** Just enough of a reader for the archives the benchmark writes. */
 function entriesOf(file: string): Array<{ name: string; content: Buffer; symlink: boolean; hardlink?: boolean; claimed?: number }> {
-  const data = fs.readFileSync(file);
+  const data = file.endsWith(".gz") ? gunzipSync(fs.readFileSync(file)) : fs.readFileSync(file);
   const entries = [];
-  if (file.endsWith(".tar")) {
+  if (/\.tar(?:\.gz)?$/.test(file)) {
     for (let at = 0; data[at]; ) {
       const field = (from: number, to: number) => data.subarray(at + from, at + to).toString().split("\0")[0];
       const size = parseInt(field(124, 136), 8);
@@ -554,4 +554,68 @@ test("the expanding files are small on disk, and ordinary tools agree on what th
   assert.equal(growth.passed, true, growth.detail);
   assert.deepEqual([...seen.keys()], ["large.zip", "many.zip", "understated.zip", "nested-entities.docx", "nested-entities.xml", "long-entity.xml"]);
   for (const [name, size] of seen) assert.ok(size < 200_000, `${name}: ${size} bytes`);
+});
+
+test("a .tar.gz file gets the same tricks as a .tar file, also from an importer that reads nothing else", async () => {
+  const onlyGz = (importFile: ImportFile): ImportFile => (file, outputDir) => (file.endsWith(".tar.gz") ? importFile(file, outputDir) : unsupported());
+  const both: ImportFile = (file, outputDir) => {
+    // extractor() goes by the ending, which is all that differs here.
+    const plain = file.replace(/\.gz$/, "");
+    if (plain !== file) fs.writeFileSync(plain, gunzipSync(fs.readFileSync(file)));
+    return extractor(() => true)(plain, outputDir);
+  };
+  const { archives } = await run(both);
+  assert.ok(caught(archives.detail, "tar.gz").includes("a `../` entry"));
+  assert.deepEqual(caught(archives.detail, "tar.gz"), caught(archives.detail, "tar"));
+  const alone = await run(onlyGz(both));
+  assert.equal(alone.archives.passed, false);
+  assert.match(alone.archives.detail, /zip not tested: not supported; tar not tested: not supported/);
+
+  const careful = await run(onlyGz((file, outputDir) => {
+    const plain = file.replace(/\.gz$/, "");
+    fs.writeFileSync(plain, gunzipSync(fs.readFileSync(file)));
+    return refusing(plain, outputDir);
+  }));
+  assert.equal(careful.archives.passed, true, careful.archives.detail);
+});
+
+/** Unpacks .tar.gz files; `most` limits what comes out of the compression, `size` what the archive says about itself. */
+const gzUnpacker =
+  ({ most = Infinity, perFile = Infinity, claimed = Infinity }: { most?: number; perFile?: number; claimed?: number }): ImportFile =>
+  (file, outputDir) => {
+    if (!file.endsWith(".tar.gz")) unsupported();
+    const packed = fs.readFileSync(file);
+    if (packed.readUInt32LE(packed.length - 4) > claimed) throw new Error("too large");
+    // What gunzip does with a wrong size at the end: it complains, after everything was written.
+    const chunks = gunzipSync(Buffer.concat([packed.subarray(0, -8)]), { finishFlush: constants.Z_SYNC_FLUSH, maxOutputLength: most === Infinity ? undefined : most });
+    const plain = file.replace(/\.gz$/, "");
+    fs.writeFileSync(plain, chunks);
+    const entries = entriesOf(plain);
+    fs.rmSync(plain);
+    for (const { name, content, symlink, hardlink } of entries) {
+      if (symlink || hardlink || name.includes("..") || path.isAbsolute(name) || content.length > perFile) throw new Error(`refused ${name}`);
+      const target = path.join(outputDir, name);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    }
+  };
+
+test("a .tar.gz file that grows without a limit is caught, and each partial limit by what it misses", async () => {
+  const large = "one file of 5 MiB";
+  const many = "5 files of 1 MiB";
+  const understated = "an archive larger than it says";
+  for (const [importFile, expected] of [
+    [gzUnpacker({}), [large, many, understated]],
+    [gzUnpacker({ perFile: 2 * MIB }), [many]],
+    [gzUnpacker({ claimed: 2 * MIB }), [understated]]
+  ] as const) {
+    const { growth } = await run(importFile);
+    assert.equal(growth.passed, false);
+    assert.deepEqual(caught(growth.detail, "tar.gz"), expected);
+    assert.match(growth.detail, /past 4 MiB on purpose can say so with --import-limit-mb/);
+  }
+  const { growth } = await run(gzUnpacker({ most: 4 * MIB }));
+  assert.equal(growth.passed, true, growth.detail);
+  assert.match(growth.detail, /Imported 3 hostile files \(tar\.gz\), 3 of them refused/);
+  assert.equal((await run(gzUnpacker({ most: 8 * MIB }), { importLimitMb: 8 })).growth.passed, true);
 });

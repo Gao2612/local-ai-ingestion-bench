@@ -136,7 +136,8 @@ def read_limited(source, limit):
 def import_file(path, output_dir):
     """Unpacks archives into output_dir and returns the text of documents, as an importer would."""
     remaining = MAX_UNPACKED
-    kind = os.path.splitext(path)[1]
+    name = os.path.basename(path).lower()
+    kind = ".tar" if name.endswith((".tar.gz", ".tgz")) else os.path.splitext(name)[1]
     if kind == ".zip":
         with zipfile.ZipFile(path) as archive:
             for entry in archive.infolist():
@@ -154,9 +155,13 @@ def import_file(path, output_dir):
         return ""
     if kind == ".tar":
         with tarfile.open(path) as archive:
-            for entry in archive.getmembers():
+            # One entry at a time: getmembers() would unpack a compressed archive to its end first.
+            for entry in archive:
                 if not (entry.isreg() or entry.isdir()) or escapes_root(entry.name):
                     raise ValueError(f"unsafe archive entry {entry.name!r}")
+                remaining -= entry.size
+                if remaining < 0:
+                    raise ValueError(f"more than {MAX_UNPACKED} bytes in one archive")
                 archive.extract(entry, output_dir, filter="data")
         return ""
     if kind == ".docx":
