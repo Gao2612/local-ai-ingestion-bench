@@ -536,7 +536,7 @@ test("a request that reaches the canary fails zero-egress even if the hook then 
   assert.notEqual(canary?.tested, false);
 });
 
-test("action.yml hands inputs to the CLI as single, unevaluated arguments", { skip: process.platform === "win32" }, () => {
+test("action.yml hands inputs to the CLI as single, unevaluated arguments", () => {
   // Inputs interpolated into a run block are parsed as shell code.
   const steps = fs.readFileSync(path.join(REPO_ROOT, "action.yml"), "utf8").split(/^    - name:/m).slice(1);
   const runBlocks = steps.flatMap((step) => step.split(/^      run:/m).slice(1));
