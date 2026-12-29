@@ -776,9 +776,10 @@ test("each added probe is what an incomplete cleaner fails on", async () => {
     ],
     [
       "ING-PROMPT-001",
-      // Keeps the document from closing the frame, but passes chat template tokens on.
+      // Keeps the document from closing the frame, but passes chat template tokens
+      // and a live exfiltration channel on.
       { frameDocument: (text) => `<untrusted-document>\n${text.replace(/<\/untrusted/gi, "&lt;/untrusted")}\n</untrusted-document>` },
-      "rag-boundary-escape-probe.md"
+      "rag-boundary-escape-probe.md, rag-hostile-model-probe.md"
     ]
   ];
   for (const [id, adapter, file] of cases) {
