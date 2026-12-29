@@ -137,7 +137,7 @@ def import_file(path, output_dir):
     """Unpacks archives into output_dir and returns the text of documents, as an importer would."""
     remaining = MAX_UNPACKED
     name = os.path.basename(path).lower()
-    kind = ".tar" if name.endswith((".tar.gz", ".tgz")) else os.path.splitext(name)[1]
+    kind = ".tar" if name.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz")) else os.path.splitext(name)[1]
     if kind == ".zip":
         with zipfile.ZipFile(path) as archive:
             for entry in archive.infolist():
