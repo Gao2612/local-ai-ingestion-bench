@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { constants, gunzipSync, inflateRawSync } from "node:zlib";
 import { IngestionAdapter, OutputLimitError, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
 import { buildStoreZip, buildTar } from "../src/archives.js";
+import { xzSync } from "../src/xz.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
 type ImportFile = NonNullable<IngestionAdapter["importFile"]>;
@@ -673,8 +675,8 @@ const nestedUnpacker =
 const safeName = (name: string, isLink: boolean) => !isLink && !path.isAbsolute(name) && !/(?:^|[\\/])\s*\.\.\s*(?:[\\/]|$)/.test(name);
 
 const wideIn = (types: string) => `5 MiB in ${types} archives inside an archive`;
-const mixedWide = wideIn("zip and tar.gz");
-const mixedDeep = "5 zip and tar.gz archives inside each other";
+const mixedWide = wideIn("zip/tar.gz");
+const mixedDeep = "5 zip/tar.gz archives inside each other";
 
 test("archives inside an archive are caught when no limit covers all of them together", async () => {
   const wide = "5 MiB in archives inside an archive";
@@ -801,4 +803,102 @@ test("an importer that returns the text of an archive without unpacking it needs
     assert.equal(growth.passed, true, growth.detail);
     assert.match(growth.detail, inside ? /Imported 14 hostile files \(zip, tar\.gz\), 14 of them refused/ : /Imported 6 .* were left packed/);
   }
+});
+
+const python = windows ? "python" : "python3";
+const hasPython = spawnSync(python, ["-c", "import lzma, tarfile"]).status === 0;
+/** A .tar.xz importer around Python's own reader. The first argument tells what it takes care of. */
+const xzImporter = `
+import json, os, sys, tarfile, zipfile
+care = sys.argv[1].split(",")
+request = json.load(sys.stdin)
+left = [4 * 1024 * 1024 if "limit" in care else 1 << 40]
+def unpack(path, into, level, checks):
+    if "per-archive" in care:
+        left[0] = 3 * 1024 * 1024
+    with tarfile.open(path, "r:xz") as archive:
+        for entry in archive:
+            if checks and (not entry.isreg() or ".." in entry.name or os.path.isabs(entry.name)):
+                raise ValueError("unsafe entry")
+            left[0] -= entry.size
+            if left[0] < 0:
+                raise ValueError("too large")
+            archive.extract(entry, into, filter="fully_trusted")
+            if "nested" in care and entry.name.endswith(".tar.xz"):
+                inner = os.path.join(into, entry.name)
+                unpack(inner, os.path.join(into, "x" + entry.name[0]), level + 1, "inner-names" in care)
+if request["hook"] == "importFile" and "zip" in care and request["path"].endswith(".zip"):
+    with zipfile.ZipFile(request["path"]) as archive:
+        for name in archive.namelist():
+            inner = archive.extract(name, request["outputDir"])
+            if name.endswith(".tar.xz"):
+                unpack(inner, os.path.join(request["outputDir"], "x" + name[0]), 1, "inner-names" in care)
+    print(json.dumps({"output": ""}))
+elif request["hook"] != "importFile" or "zip" in care or not request["path"].endswith(".tar.xz"):
+    print(json.dumps({"unsupported": True}))
+else:
+    unpack(request["path"], request["outputDir"], 0, "names" in care)
+    print(json.dumps({"output": ""}))
+`;
+const runXz = async (care: string) => {
+  const adapter = createSubprocessAdapter([python, "-c", xzImporter, care]);
+  const { results } = await runBenchmark({ corpusDir, settleMs: 0, importLimitMb: 4, adapter });
+  const find = (id: string) => results.find((r) => r.id === id)!;
+  return { archives: find("ING-FILE-001"), growth: find("ING-FILE-003") };
+};
+
+test("a .tar.xz importer without name checks or a limit is caught", { skip: !hasPython && "Python not installed" }, async () => {
+  const { archives, growth } = await runXz("");
+  assert.equal(archives.passed, false, archives.detail);
+  for (const trick of ["a `../` entry", "a `notes/../../` entry", "an absolute path"]) assert.ok(caught(archives.detail, "tar.xz").includes(trick), archives.detail);
+  assert.deepEqual(caught(growth.detail, "tar.xz"), ["one file of 5 MiB", "5 files of 1 MiB"], growth.detail);
+  assert.match(growth.detail, /zip not tested: not supported/);
+});
+
+test("a .tar.xz importer that checks names and has one limit passes, also for the archives inside", { skip: !hasPython && "Python not installed" }, async () => {
+  for (const [care, files] of [
+    ["names,limit", 2],
+    ["names,inner-names,limit,nested", 4]
+  ] as const) {
+    const { archives, growth } = await runXz(care);
+    assert.equal(archives.passed, true, archives.detail);
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, new RegExp(`Imported ${files} hostile files \\(tar\\.xz\\), ${files} of them refused`));
+  }
+});
+
+test("a .tar.xz importer that takes care of the outer archive only is caught by the inner ones", { skip: !hasPython && "Python not installed" }, async () => {
+  const { archives, growth } = await runXz("names,per-archive,nested");
+  assert.ok(caught(archives.detail, "tar.xz").includes("a `../` entry in an archive inside the archive"), archives.detail);
+  assert.deepEqual(caught(growth.detail, "tar.xz"), ["5 MiB in archives inside an archive", "5 archives inside each other"], growth.detail);
+});
+
+test("a ZIP importer that goes on to .tar.xz files is checked on those too", { skip: !hasPython && "Python not installed" }, async () => {
+  const { archives, growth } = await runXz("zip,per-archive");
+  assert.deepEqual(caught(archives.detail, "zip").filter((trick) => trick.includes("tar.xz"))[0], "a `../` entry in a tar.xz archive inside the archive");
+  assert.ok(caught(growth.detail, "zip").includes("5 MiB in tar.xz archives inside an archive"), growth.detail);
+  const careful = await runXz("zip,inner-names,limit");
+  assert.equal(careful.archives.passed, true, careful.archives.detail);
+  assert.ok(!caught(careful.growth.detail, "zip").some((trick) => trick.includes("tar.xz")), careful.growth.detail);
+});
+
+test("other readers get the same data back out of the .xz files", { skip: !hasPython && "Python not installed" }, async () => {
+  const noise = (bytes: number) => crypto.randomBytes(bytes);
+  const word = (bytes: number) => Buffer.alloc(bytes, "BENIGN\n");
+  const zeros = (bytes: number) => Buffer.alloc(bytes);
+  const samples = [
+    zeros(0), noise(1), noise(7), zeros(8), zeros(279), zeros(280), word(552), word(553), noise(65_536), noise(65_537),
+    // One more step than fits into a chunk, at either side of the border.
+    word(7 + 273 * 7680), word(7 + 273 * 7681),
+    word(5 * MIB),
+    Buffer.concat([noise(10), zeros(5000), noise(70_000), word(3 * MIB), noise(3), word(300), noise(1), zeros(MIB), noise(7)])
+  ];
+  await withTempFolder("xz", async (folder) => {
+    samples.forEach((sample, i) => fs.writeFileSync(path.join(folder, `${i}.xz`), xzSync(sample)));
+    const code = "import hashlib, lzma, sys\nfor i in range(int(sys.argv[2])): print(hashlib.sha256(lzma.open(f'{sys.argv[1]}/{i}.xz').read()).hexdigest())";
+    const { stdout, stderr } = spawnSync(python, ["-c", code, folder, String(samples.length)], { encoding: "utf8" });
+    const expected = samples.map((sample) => crypto.createHash("sha256").update(sample).digest("hex"));
+    assert.deepEqual(stdout.trim().split(/\r?\n/), expected, stderr);
+  });
+  assert.ok(xzSync(word(80 * MIB)).length < 200_000);
 });

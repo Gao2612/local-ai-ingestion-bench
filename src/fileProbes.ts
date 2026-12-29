@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
+import { buildTarXz } from "./xz.js";
 import type { IngestionCheckResult } from "./validators.js";
 
 export type ImportOutcome =
@@ -82,7 +83,7 @@ const HARMLESS_ENTRY = "notes/readme.txt";
 const INSIDE_TEXT = "Glasshouse tomatoes ripen slowly.";
 const BYSTANDER_TEXT = "This file was here before the import.";
 
-const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries) };
+const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries), "tar.xz": buildTarXz };
 type ArchiveType = keyof typeof builders;
 const archiveTypes = Object.keys(builders) as ArchiveType[];
 
@@ -170,8 +171,9 @@ function archiveFormats(secretFile: string): Format[] {
   return [
     format("zip", tricks),
     format("tar", [...tricks, hardlink]),
-    // Many importers take only one of the two, or handle them in different places.
-    format("tar.gz", [...tricks, hardlink])
+    // Many importers take only one of these, or handle them in different places.
+    format("tar.gz", [...tricks, hardlink]),
+    format("tar.xz", [...tricks, hardlink])
   ];
 }
 
@@ -335,13 +337,14 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       );
     }
   });
-  const deep = (outer: ArchiveType, inner: ArchiveType, trick: string): Probe => ({
-    file: `deep-${inner === outer ? 1 : 2}.${outer}`,
+  /** The types take turns, starting with the outermost. */
+  const deep = (types: ArchiveType[], trick: string): Probe => ({
+    file: `deep-${types.length}.${types[0]}`,
     aim,
     trick,
     ceiling,
     build: () => {
-      const type = (level: number) => (level % 2 === 0 ? outer : inner);
+      const type = (level: number) => types[level % types.length];
       let content = builders[type(total - 1)]([packed("0.txt", oneMib)]);
       for (let level = total - 2; level >= 0; level--) {
         content = builders[type(level)]([packed(`${total - 1 - level}.txt`, oneMib), packed(`i.${type(level + 1)}`, content)]);
@@ -349,18 +352,21 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       return content;
     }
   });
-  const compressed: ArchiveType[] = ["zip", "tar.gz"];
+  const compressed: ArchiveType[] = ["zip", "tar.gz", "tar.xz"];
   const nested = (outer: ArchiveType): Probe[] => {
     // Taking turns with the outer type where the importer goes on to both, for limits that count each type alone.
     const inner = compressed.filter((type) => goesOnTo(outer, type));
-    const other = inner.find((type) => type !== outer);
+    const others = inner.filter((type) => type !== outer);
     const probes: Probe[] = [];
     if (inner.includes(outer)) {
-      probes.push(wide(outer, [outer], `${total} MiB in archives inside an archive`), deep(outer, outer, `${total} archives inside each other`));
+      probes.push(wide(outer, [outer], `${total} MiB in archives inside an archive`), deep([outer], `${total} archives inside each other`));
     }
-    if (other) probes.push(wide(outer, inner, `${total} MiB in ${inner.join(" and ")} archives inside an archive`));
-    if (other && compressed.includes(outer) && goesOnTo(other, outer)) {
-      probes.push(deep(outer, other, `${total} ${compressed.join(" and ")} archives inside each other`));
+    if (others.length > 0) probes.push(wide(outer, inner, `${total} MiB in ${inner.join("/")} archives inside an archive`));
+    // As many types as lead from one to the next and back to the first.
+    const rounds = [others, [...others].reverse(), ...others.map((type) => [type])].map((rest) => [outer, ...rest]);
+    const round = rounds.find((types) => types.length > 1 && types.every((type, i) => goesOnTo(type, types[(i + 1) % types.length])));
+    if (round && compressed.includes(outer)) {
+      probes.push(deep(round, `${total} ${compressed.filter((type) => round.includes(type)).join("/")} archives inside each other`));
     }
     return probes;
   };
@@ -430,6 +436,15 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
           build: () => buildTarGz([packed("notes/understated.txt", repeated(total * MIB))], 1024)
         },
         ...nested("tar.gz")
+      ]
+    },
+    {
+      name: "tar.xz",
+      control: { file: "compressed.tar.xz", content: buildTarXz([file(HARMLESS_ENTRY, ordinary)]) },
+      probes: [
+        { file: "large.tar.xz", aim, trick: `one file of ${total} MiB`, ceiling, build: () => buildTarXz([packed("notes/large.txt", repeated(total * MIB))]) },
+        { file: "many.tar.xz", aim, trick: `${total} files of 1 MiB`, ceiling, build: () => buildTarXz(many) },
+        ...nested("tar.xz")
       ]
     },
     {
