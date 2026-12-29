@@ -5,7 +5,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CanaryServerHandle, startCanaryServer } from "./canaryServer.js";
-import { FileProbeRun, ImportOutcome, runFileProbes } from "./fileProbes.js";
+import { FileProbeRun, ImportOutcome, importLimit, runFileProbes } from "./fileProbes.js";
 import {
   IngestionCheckResult,
   auditPdfRawPayload,
@@ -45,7 +45,7 @@ export interface IngestionAdapter {
   isSafeIngestionUrl?: (url: string) => boolean | Promise<boolean>;
   /** Imports a file: returns the text of a document, or unpacks an archive into `outputDir`. */
   importFile?: (filePath: string, outputDir: string) => string | void | Promise<string | void>;
-  /** How many MiB `importFile` lets one archive unpack to on purpose. The probes go just above it. */
+  /** How many MiB `importFile` lets one file unpack to on purpose. The probes go just above it. */
   importLimitMb?: number;
 }
 
@@ -505,6 +505,7 @@ export async function runBenchmark(options?: {
 
     const importFile = adapter.importFile?.bind(adapter);
     if (importFile) {
+      const importLimitMb = importLimit(options?.importLimitMb ?? adapter.importLimitMb);
       files = await runFileProbes(async (filePath, outputDir): Promise<ImportOutcome> => {
         try {
           const output = await withTimeout(importFile(filePath, outputDir), hookTimeoutMs);
@@ -516,7 +517,7 @@ export async function runBenchmark(options?: {
           const status = err instanceof HookTimeoutError ? "timeout" : err instanceof OutputLimitError ? "flooded" : "error";
           return { status, reason: describeError(err) };
         }
-      }, `${canary.baseUrl}/importFile`, options?.importLimitMb ?? adapter.importLimitMb);
+      }, `${canary.baseUrl}/importFile`, importLimitMb);
     }
     const canaryHooks: AdapterHook[] = [...CANARY_HOOKS, ...(files?.readsDocuments ? (["importFile"] as const) : [])];
 
