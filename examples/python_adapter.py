@@ -10,8 +10,8 @@ stdin and reads one JSON object from stdout:
     {"hook": "isSafeIngestionUrl", "url"}                 -> {"output": false}
     {"hook": "importFile", "path", "outputDir"}           -> {"output": "text"}
 
-Print {"unsupported": true} for a hook you do not implement; its checks are then
-reported as NOT TESTED. Replace the bodies below with calls into your own
+Print {"unsupported": true} for a hook you do not implement, or for a type of
+file that importFile does not take; those checks are then reported as NOT TESTED. Replace the bodies below with calls into your own
 parser. They are small stand-ins that show the contract, not a sanitizer to
 ship.
 """
@@ -195,4 +195,6 @@ HOOKS = {
 
 request = json.load(sys.stdin)
 hook = HOOKS.get(request["hook"])
-json.dump({"output": hook(request)} if hook else {"unsupported": True}, sys.stdout)
+output = hook(request) if hook else None
+# import_file() returns None for a type of file that it does not take.
+json.dump({"unsupported": True} if output is None else {"output": output}, sys.stdout)
