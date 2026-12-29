@@ -13,7 +13,7 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
-function crc32(buf: Buffer): number {
+export function crc32(buf: Buffer): number {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
