@@ -799,7 +799,7 @@ test("a guard that gets entries wrong has them named", async () => {
   });
   assert.match(resultOf(payload, "ING-ZIP-001").detail, /Let through 7 of 10 unsafe entries: .*windows-escape\.txt, .* and 2 more\./);
   const urls = resultOf(payload, "ING-SSRF-003").detail;
-  assert.match(urls, /Let through 23 of 26 unsafe entries: file:\/\/\/etc\/passwd, .* and 18 more/);
+  assert.match(urls, /Let through 24 of 28 unsafe entries: file:\/\/\/etc\/passwd, .* and 19 more/);
   assert.match(urls, /Refused 2 of 5 safe entries: https:\/\/localhost\.example\.com\//);
 });
 
