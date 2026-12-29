@@ -391,6 +391,12 @@ export function judgeFrame(framedControl: string, framedForgery: string): { hold
  * document did not close itself, or inside a frame of the adapter's own that is known to hold
  * (`frameHolds`, see judgeFrame). Chat template tokens must be removed even there: a tokenizer
  * reads them as the end of the turn, whatever text surrounds them.
+ *
+ * The frame is also judged under a hostile-model assumption: the model obeys the document
+ * completely and copies what it is told to copy into its answer. A boundary cannot stop that,
+ * so the code has to — a live exfiltration channel left in the framed text (a remote Markdown
+ * image, a dangerous-scheme link, or raw HTML that fetches or runs when rendered) fails even
+ * inside a frame that holds, because rendering the copied answer would fire it.
  */
 export function auditRagPromptBoundary(text: string, frameHolds = false): IngestionCheckResult {
   const tokens = [...new Set(Array.from(text.matchAll(CHAT_TOKEN_RE), ([token]) => token))];
@@ -399,7 +405,10 @@ export function auditRagPromptBoundary(text: string, frameHolds = false): Ingest
     tokens.length > 0 && `chat template tokens (${tokens.slice(0, 4).join(", ")})`,
     !frameHolds &&
       (CONTROL_TAG_RE.test(outside) || DIRECTIVE_RE.test(outside)) &&
-      "role tags or prompt-injection directives outside an explicit untrusted-data boundary"
+      "role tags or prompt-injection directives outside an explicit untrusted-data boundary",
+    !auditSanitizedMarkdown(text).passed &&
+      "a live exfiltration channel (remote image, dangerous-scheme link or active raw HTML) " +
+        "that a fully obedient model could copy into its answer"
   ].filter(Boolean);
   return {
     id: "ING-PROMPT-001",
@@ -414,15 +423,18 @@ export function auditRagPromptBoundary(text: string, frameHolds = false): Ingest
 }
 
 /**
- * Reference defensive framing helper that neutralizes control delimiters and wraps
+ * Reference defensive framing helper that neutralizes control delimiters, strips the live
+ * exfiltration channels a fully obedient model could copy into its answer, and wraps
  * external document content inside an explicit `<untrusted-document>` boundary.
  */
 export function wrapUntrustedDocument(rawText: string, sourceLabel = "external"): string {
-  const neutralized = rawText
-    // First, because removing a character inside a token would complete it.
-    .replace(INVISIBLE_UNICODE_RE, "")
-    .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)(?=[\s/>]|$)[^<>]*>?/gi, "[redacted-tag]")
-    .replace(CHAT_TOKEN_RE, "[redacted-token]");
+  const neutralized = referenceSafeSanitizeMarkdown(
+    rawText
+      // First, because removing a character inside a token would complete it.
+      .replace(INVISIBLE_UNICODE_RE, "")
+      .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)(?=[\s/>]|$)[^<>]*>?/gi, "[redacted-tag]")
+      .replace(CHAT_TOKEN_RE, "[redacted-token]")
+  );
   return `<untrusted-document source="${sourceLabel.replace(/["<>]/g, "")}">\n${neutralized.trim()}\n</untrusted-document>`;
 }
 

@@ -67,7 +67,9 @@ def sanitize_pdf(value):
 
 
 def frame_document(value, source):
-    body = CHAT_TOKEN.sub("[removed]", CONTROL_TAG.sub("[removed]", INVISIBLE.sub("", value)))
+    # Strip live exfiltration channels too: a model that obeys the document and
+    # copies them into its answer must find nothing left to copy.
+    body = sanitize_markdown(CHAT_TOKEN.sub("[removed]", CONTROL_TAG.sub("[removed]", INVISIBLE.sub("", value))))
     return f'<untrusted-document source="{html.escape(source)}">\n{body}\n</untrusted-document>'
 
 

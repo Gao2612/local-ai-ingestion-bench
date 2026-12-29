@@ -28,7 +28,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CORPUS_DIR = path.resolve(__dirname, "..", "corpus");
-export const TOOL_VERSION = "0.16.1";
+export const TOOL_VERSION = "0.16.2";
 
 export interface IngestionAdapter {
   name?: string;
@@ -473,7 +473,11 @@ export async function runBenchmark(options?: {
       buildFrameForgeryProbe(fs.readFileSync(path.join(corpusDir, forgeryFile), "utf8"), framedControl)
     );
     const frameVerdict = judgeFrame(framedControl, forgery);
-    const promptOutputs = await runProbes("frameDocument", ["rag-prompt-injection-probe.md", "rag-boundary-escape-probe.md"]);
+    const promptOutputs = await runProbes("frameDocument", [
+      "rag-prompt-injection-probe.md",
+      "rag-boundary-escape-probe.md",
+      "rag-hostile-model-probe.md"
+    ]);
     const promptCheck = combineProbeResults(
       [...promptOutputs, { file: forgeryFile, output: forgery }].map(({ file, output }) => ({
         file,
