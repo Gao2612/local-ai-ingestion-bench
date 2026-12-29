@@ -75,14 +75,25 @@ If your parser hands work to something slower, such as a render queue or a headl
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.11.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
   with:
     adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
     format: "sarif"
     output: "ingestion-bench.sarif"
 ```
 
-For a parser in another language, run the CLI in a step instead, because `adapter-cmd` in the `v0.11.0` Action fails on commands that contain a space:
+For a parser in another language, pass the command that starts it as `adapter-cmd`. Put quotes around a path that contains a space:
+
+```yaml
+- name: Run AI ingestion security benchmark
+  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  with:
+    adapter-cmd: "python3 ./security/my_adapter.py"
+    format: "sarif"
+    output: "ingestion-bench.sarif"
+```
+
+Or run the CLI in a step of your own:
 
 ```bash
 npx github:Gao2612/local-ai-ingestion-bench --adapter-cmd "python3 ./security/my_adapter.py" --format sarif --output ingestion-bench.sarif
