@@ -277,10 +277,12 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return false;
   if (url.username || url.password) return false;
-  // A trailing dot marks a fully qualified name; "localhost." is still localhost.
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  // Strip IPv6 brackets and trailing dots ("localhost." / "localhost.." is still localhost).
+  // Reject percent-encoded zone IDs or characters inside hostnames (e.g., [fe80::1%25eth0]).
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (
     !host ||
+    host.includes("%") ||
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
