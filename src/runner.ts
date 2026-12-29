@@ -5,7 +5,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CanaryServerHandle, startCanaryServer } from "./canaryServer.js";
-import { FileProbeRun, ImportOutcome, importLimit, runFileProbes } from "./fileProbes.js";
+import { FileProbeRun, ImportOutcome, importAnswerChars, importLimit, runFileProbes } from "./fileProbes.js";
 import {
   IngestionCheckResult,
   auditPdfRawPayload,
@@ -47,6 +47,8 @@ export interface IngestionAdapter {
   importFile?: (filePath: string, outputDir: string) => string | void | Promise<string | void>;
   /** How many MiB `importFile` lets one file unpack to on purpose. The probes go just above it. */
   importLimitMb?: number;
+  /** Set by adapters that stop reading an answer at some length. The benchmark raises it to what its probes need. */
+  importOutput?: { maxChars: number };
 }
 
 /** Thrown by a hook that exists on the adapter but turns out not to be implemented behind it. */
@@ -506,6 +508,8 @@ export async function runBenchmark(options?: {
     const importFile = adapter.importFile?.bind(adapter);
     if (importFile) {
       const importLimitMb = importLimit(options?.importLimitMb ?? adapter.importLimitMb);
+      const answer = adapter.importOutput;
+      if (answer) answer.maxChars = Math.max(answer.maxChars, importAnswerChars(importLimitMb));
       files = await runFileProbes(async (filePath, outputDir): Promise<ImportOutcome> => {
         try {
           const output = await withTimeout(importFile(filePath, outputDir), hookTimeoutMs);

@@ -317,6 +317,8 @@ export const DEFAULT_IMPORT_LIMIT_MB = 64;
 export const MAX_IMPORT_LIMIT_MB = 256;
 export const importLimit = (asked: number | undefined): number =>
   Math.min(Math.max(Math.ceil(asked ?? 0) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
+/** How long an answer in JSON can be without meaning that nothing stopped the file from growing. */
+export const importAnswerChars = (limitMb: number): number => Math.ceil(limitMb * 1.25 * 1.5) * MIB;
 /** Text that the entity probes expand to; small enough for any machine, out of a file of 1 to 70 KB. */
 const ENTITY_TEXT_BYTES = 12 * MIB;
 

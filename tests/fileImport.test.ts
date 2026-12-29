@@ -1119,3 +1119,22 @@ test("Word importers that refuse large documents, cut them off or leave pictures
   }
   assert.equal((await run(wordReader({ real: 8 * MIB }), { importLimitMb: 8 })).growth.passed, true);
 });
+
+test("a command may answer with as much text as its limit allows", async () => {
+  // Cuts everything off at 40 MiB, which is under the limit of 64 but a long answer.
+  const code = `
+    let input = "";
+    process.stdin.on("data", (chunk) => (input += chunk)).on("end", () => {
+      const { hook, path } = JSON.parse(input);
+      if (hook !== "importFile" || !path.endsWith(".docx")) return console.log('{"unsupported": true}');
+      const text = path.endsWith("large.docx") ? "BENIGN ".repeat(MOST) : "Quarterly figures: revenue grew.";
+      process.stdout.write(JSON.stringify({ output: text }));
+    });`;
+  for (const [mib, passed] of [[40, true], [80, false]] as const) {
+    const adapter = createSubprocessAdapter([process.execPath, "-e", code.replace("MOST", String(Math.floor((mib * MIB) / 7)))]);
+    const { results } = await runBenchmark({ corpusDir, settleMs: 0, adapter });
+    const growth = results.find((result) => result.id === "ING-FILE-003")!;
+    assert.equal(growth.passed, passed, growth.detail);
+    if (!passed) assert.deepEqual(caught(growth.detail, "docx"), ["a document of 80 MiB"]);
+  }
+});
