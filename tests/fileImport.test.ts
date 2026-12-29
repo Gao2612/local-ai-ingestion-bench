@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { constants, gunzipSync, inflateRawSync } from "node:zlib";
 import { IngestionAdapter, OutputLimitError, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
 import { buildStoreZip, buildTar } from "../src/archives.js";
+import { buildSevenZip } from "../src/sevenZip.js";
 import { xzSync } from "../src/xz.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
@@ -840,12 +841,13 @@ else:
     unpack(request["path"], request["outputDir"], 0, "names" in care)
     print(json.dumps({"output": ""}))
 `;
-const runXz = async (care: string) => {
-  const adapter = createSubprocessAdapter([python, "-c", xzImporter, care]);
+const runImporter = async (importer: string, care: string) => {
+  const adapter = createSubprocessAdapter([python, "-c", importer, care]);
   const { results } = await runBenchmark({ corpusDir, settleMs: 0, importLimitMb: 4, adapter });
   const find = (id: string) => results.find((r) => r.id === id)!;
   return { archives: find("ING-FILE-001"), growth: find("ING-FILE-003") };
 };
+const runXz = (care: string) => runImporter(xzImporter, care);
 
 test("a .tar.xz importer without name checks or a limit is caught", { skip: !hasPython && "Python not installed" }, async () => {
   const { archives, growth } = await runXz("");
@@ -901,4 +903,153 @@ test("other readers get the same data back out of the .xz files", { skip: !hasPy
     assert.deepEqual(stdout.trim().split(/\r?\n/), expected, stderr);
   });
   assert.ok(xzSync(word(80 * MIB)).length < 200_000);
+});
+
+/** A .7z importer: a reader of its own for the header, and Python's lzma for the data. */
+const sevenZipImporter = `
+import binascii, json, lzma, os, struct, sys
+care = sys.argv[1].split(",")
+request = json.load(sys.stdin)
+left = [4 * 1024 * 1024 if "limit" in care else 1 << 40]
+
+class Header:
+    def __init__(self, data):
+        self.data, self.at = data, 0
+    def take(self, count):
+        self.at += count
+        return self.data[self.at - count : self.at]
+    def expect(self, *values):
+        got = self.take(len(values))
+        assert got == bytes(values), (self.at, got, bytes(values))
+    def number(self):
+        first, value, mask = self.take(1)[0], 0, 0x80
+        for i in range(8):
+            if not first & mask:
+                return value + ((first & (mask - 1)) << (8 * i))
+            value |= self.take(1)[0] << (8 * i)
+            mask >>= 1
+        return value
+
+def entries(path):
+    with open(path, "rb") as file:
+        data = file.read()
+    assert data[:6] == bytes([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+    crc, offset, size, header_crc = struct.unpack("<IQQI", data[8:32])
+    assert crc == binascii.crc32(data[12:32])
+    raw = data[32 + offset : 32 + offset + size]
+    assert header_crc == binascii.crc32(raw) and 32 + offset + size == len(data)
+    h = Header(raw)
+    h.expect(1, 4, 6, 0, 1, 9)
+    packed = h.number()
+    h.expect(0, 7, 11, 1, 0, 1, 0x21, 0x21, 1)
+    dictionary = h.take(1)[0]
+    assert dictionary == 16
+    h.expect(12)
+    total = h.number()
+    h.expect(0, 8, 13)
+    count = h.number()
+    sizes = []
+    if count > 1:
+        h.expect(9)
+        sizes = [h.number() for _ in range(count - 1)]
+    sizes.append(total - sum(sizes))
+    h.expect(10, 1)
+    checksums = struct.unpack(f"<{count}I", h.take(4 * count))
+    h.expect(0, 0, 5)
+    assert h.number() == count
+    h.expect(17)
+    names = h.take(h.number())
+    assert names[0] == 0
+    names = names[1:].decode("utf-16-le").split(chr(0))[:-1]
+    h.expect(21)
+    attributes = h.take(h.number())
+    assert attributes[:2] == bytes([1, 0])
+    attributes = struct.unpack(f"<{count}I", attributes[2:])
+    h.expect(0, 0)
+    assert h.at == len(raw) and len(names) == count
+    source = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}])
+    content = source.decompress(data[32 : 32 + packed])
+    assert source.eof and len(content) == total
+    at = 0
+    for name, size, checksum, attribute in zip(names, sizes, checksums, attributes):
+        part = content[at : at + size]
+        assert checksum == binascii.crc32(part)
+        at += size
+        yield name, part, (attribute >> 16) & 0o170000 == 0o120000
+
+def unpack(path, into, checks):
+    if "per-archive" in care:
+        left[0] = 3 * 1024 * 1024
+    for name, content, link in entries(path):
+        if checks and (link or ".." in name or os.path.isabs(name)):
+            raise ValueError("unsafe entry")
+        left[0] -= len(content)
+        if left[0] < 0:
+            raise ValueError("too large")
+        target = os.path.join(into, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if link:
+            os.symlink(content.decode(), target)
+        else:
+            with open(target, "wb") as file:
+                file.write(content)
+        if "nested" in care and name.endswith(".7z"):
+            unpack(target, os.path.join(into, "x" + name[0]), "inner-names" in care)
+
+if request["hook"] != "importFile" or not request["path"].endswith(".7z"):
+    print(json.dumps({"unsupported": True}))
+else:
+    unpack(request["path"], request["outputDir"], "names" in care)
+    print(json.dumps({"output": ""}))
+`;
+const run7z = (care: string) => runImporter(sevenZipImporter, care);
+
+test("a .7z importer without name checks or a limit is caught", { skip: !hasPython && "Python not installed" }, async () => {
+  const { archives, growth } = await run7z("");
+  assert.equal(archives.passed, false, archives.detail);
+  for (const trick of ["a `../` entry", "a `notes/../../` entry", "an absolute path", ...(windows ? [] : ["a symbolic link in the archive"])]) {
+    assert.ok(caught(archives.detail, "7z").includes(trick), archives.detail);
+  }
+  assert.deepEqual(caught(growth.detail, "7z"), ["one file of 5 MiB", "5 files of 1 MiB"], growth.detail);
+  assert.match(growth.detail, /tar\.xz not tested: not supported/);
+});
+
+test("a .7z importer that checks names and has one limit passes, also for the archives inside", { skip: !hasPython && "Python not installed" }, async () => {
+  for (const [care, files] of [
+    ["names,limit", 2],
+    ["names,inner-names,limit,nested", 4]
+  ] as const) {
+    const { archives, growth } = await run7z(care);
+    assert.equal(archives.passed, true, archives.detail);
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, new RegExp(`Imported ${files} hostile files \\(7z\\), ${files} of them refused`));
+  }
+});
+
+test("a .7z importer that takes care of the outer archive only is caught by the inner ones", { skip: !hasPython && "Python not installed" }, async () => {
+  const { archives, growth } = await run7z("names,per-archive,nested");
+  assert.ok(caught(archives.detail, "7z").includes("a `../` entry in an archive inside the archive"), archives.detail);
+  assert.deepEqual(caught(growth.detail, "7z"), ["5 MiB in archives inside an archive", "5 archives inside each other"], growth.detail);
+});
+
+const sevenZipTool = ["7z", "7zz", "7za"].find((tool) => spawnSync(tool, ["i"]).status === 0);
+test("7-Zip itself gets the same files back out of the .7z archives", { skip: !sevenZipTool && "7-Zip not installed" }, async () => {
+  const entries = [
+    { name: "one.txt", content: Buffer.from("x") },
+    { name: "notes/small.bin", content: crypto.randomBytes(128) },
+    { name: "notes/stored.bin", content: crypto.randomBytes(70_000) },
+    { name: "notes/large.txt", content: Buffer.alloc(3 * MIB, "BENIGN\n") },
+    { name: "zeros.bin", content: Buffer.alloc(16_384) }
+  ];
+  await withTempFolder("7z", async (folder) => {
+    const archive = path.join(folder, "made.7z");
+    const out = path.join(folder, "out");
+    for (const some of [entries, entries.slice(0, 1)]) {
+      fs.writeFileSync(archive, buildSevenZip(some));
+      const { status, stdout, stderr } = spawnSync(sevenZipTool!, ["x", "-y", `-o${out}`, archive], { encoding: "utf8" });
+      assert.equal(status, 0, stdout + stderr);
+      for (const { name, content } of some) assert.ok(fs.readFileSync(path.join(out, name)).equals(content), name);
+      fs.rmSync(out, { recursive: true });
+    }
+  });
 });

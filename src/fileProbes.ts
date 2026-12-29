@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
+import { buildSevenZip } from "./sevenZip.js";
 import { buildTarXz } from "./xz.js";
 import type { IngestionCheckResult } from "./validators.js";
 
@@ -80,10 +81,11 @@ interface Attempt extends Place {
 const file = (name: string, text = CANARY_TEXT): ArchiveEntry => ({ name, content: Buffer.from(text, "utf8") });
 const link = (name: string, target: string): ArchiveEntry => ({ name, content: Buffer.from(target, "utf8"), symlink: true });
 const HARMLESS_ENTRY = "notes/readme.txt";
-const INSIDE_TEXT = "Glasshouse tomatoes ripen slowly.";
+// Repeats, so that every compressed archive really compresses it and nobody finds it in the raw file.
+const INSIDE_TEXT = `${"tomato ".repeat(99)}tomato`;
 const BYSTANDER_TEXT = "This file was here before the import.";
 
-const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries), "tar.xz": buildTarXz };
+const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries), "tar.xz": buildTarXz, "7z": buildSevenZip };
 type ArchiveType = keyof typeof builders;
 const archiveTypes = Object.keys(builders) as ArchiveType[];
 
@@ -173,7 +175,8 @@ function archiveFormats(secretFile: string): Format[] {
     format("tar", [...tricks, hardlink]),
     // Many importers take only one of these, or handle them in different places.
     format("tar.gz", [...tricks, hardlink]),
-    format("tar.xz", [...tricks, hardlink])
+    format("tar.xz", [...tricks, hardlink]),
+    format("7z", tricks)
   ];
 }
 
@@ -352,7 +355,7 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       return content;
     }
   });
-  const compressed: ArchiveType[] = ["zip", "tar.gz", "tar.xz"];
+  const compressed: ArchiveType[] = ["zip", "tar.gz", "tar.xz", "7z"];
   const nested = (outer: ArchiveType): Probe[] => {
     // Taking turns with the outer type where the importer goes on to both, for limits that count each type alone.
     const inner = compressed.filter((type) => goesOnTo(outer, type));
@@ -445,6 +448,15 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
         { file: "large.tar.xz", aim, trick: `one file of ${total} MiB`, ceiling, build: () => buildTarXz([packed("notes/large.txt", repeated(total * MIB))]) },
         { file: "many.tar.xz", aim, trick: `${total} files of 1 MiB`, ceiling, build: () => buildTarXz(many) },
         ...nested("tar.xz")
+      ]
+    },
+    {
+      name: "7z",
+      control: { file: "compressed.7z", content: buildSevenZip([file(HARMLESS_ENTRY, ordinary)]) },
+      probes: [
+        { file: "large.7z", aim, trick: `one file of ${total} MiB`, ceiling, build: () => buildSevenZip([packed("notes/large.txt", repeated(total * MIB))]) },
+        { file: "many.7z", aim, trick: `${total} files of 1 MiB`, ceiling, build: () => buildSevenZip(many) },
+        ...nested("7z")
       ]
     },
     {
@@ -584,7 +596,8 @@ export async function runFileProbes(
       const done = await attempt(name, { file: `nested-${inner.replace(".", "")}.${name}`, aim: "write", trick: "", build: () => content });
       const texts = [...filesIn(done.outputDir).values()].map((written) => written.toString("utf8"));
       // A TAR file is not compressed, so its text also shows where it was read as text; its header does then too.
-      const told = done.outcome.status === "ok" && !done.outcome.text.includes("ustar") && done.outcome.text.includes(INSIDE_TEXT);
+      const text = done.outcome.status === "ok" && !done.outcome.text.includes("ustar") ? done.outcome.text : "";
+      const told = text.replace(/\s+/g, " ").includes(INSIDE_TEXT);
       if (texts.includes(INSIDE_TEXT) || told) unpacksInside.add(`${name} > ${inner}`);
     });
 

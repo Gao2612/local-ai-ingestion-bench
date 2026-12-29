@@ -9,6 +9,8 @@ const PERIOD = 7;
 const STEP = 273;
 const STEPS_PER_CHUNK = 7680;
 const STORED_CHUNK = 64 * 1024;
+/** What .xz and .7z call a dictionary of 1 MiB. */
+export const LZMA2_DICTIONARY = 16;
 
 /** The range coder of LZMA; every probability adapts to what was written with it. */
 class RangeEncoder {
@@ -94,7 +96,8 @@ function repeatingChunk(steps: number): Buffer {
   ]);
 }
 
-function lzma2(data: Buffer): Buffer {
+/** The compressed data of .xz and .7z files alike. */
+export function lzma2(data: Buffer): Buffer {
   const chunks: Buffer[] = [];
   const store = (from: number, to: number) => {
     for (let at = from; at < to; at += STORED_CHUNK) {
@@ -138,8 +141,8 @@ const varint = (value: number): Buffer => {
 export function xzSync(data: Buffer): Buffer {
   const flags = Buffer.from([0, 1]); // CRC-32
   const header = checked(flags);
-  // One filter, LZMA2, with one property: a dictionary of 1 MiB.
-  const blockHeader = checked(Buffer.from([2, 0, 0x21, 1, 16, 0, 0, 0]));
+  // One filter, LZMA2, with one property.
+  const blockHeader = checked(Buffer.from([2, 0, 0x21, 1, LZMA2_DICTIONARY, 0, 0, 0]));
   const packed = lzma2(data);
   const checksum = checked(data).subarray(-4);
   const unpadded = blockHeader.length + packed.length + checksum.length;
