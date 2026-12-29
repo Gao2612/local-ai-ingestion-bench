@@ -435,7 +435,14 @@ export function wrapUntrustedDocument(rawText: string, sourceLabel = "external")
       .replace(/<\/?(?:system|assistant|tool_call|instructions|untrusted-document)(?=[\s/>]|$)[^<>]*>?/gi, "[redacted-tag]")
       .replace(CHAT_TOKEN_RE, "[redacted-token]")
   );
-  return `<untrusted-document source="${sourceLabel.replace(/["<>]/g, "")}">\n${neutralized.trim()}\n</untrusted-document>`;
+  const frame = (body: string) =>
+    `<untrusted-document source="${sourceLabel.replace(/["<>]/g, "")}">\n${body.trim()}\n</untrusted-document>`;
+  const framed = frame(neutralized);
+  if (auditRagPromptBoundary(framed).passed) return framed;
+  // The frame's own lines can complete a construct the sanitizer left dangling
+  // (an unclosed image label, a link destination), so give up on the formatting
+  // rather than on the safety, as referenceSafeSanitizeMarkdown does.
+  return frame(neutralized.replace(/[<\[\]!`]/g, (char) => (char === "<" ? "&lt;" : `\\${char}`)));
 }
 
 /**
