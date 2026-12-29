@@ -58,6 +58,8 @@ interface Probe {
   inner?: string;
   /** Probes that aim to expand: more bytes than this, on disk or as text, mean that nothing stopped it. */
   ceiling?: number;
+  /** The ceiling is one of the probe's own and does not follow --import-limit-mb. */
+  ownCeiling?: boolean;
 }
 
 interface Format {
@@ -180,26 +182,31 @@ function archiveFormats(secretFile: string): Format[] {
   ];
 }
 
-function buildDocx(documentXml: string, relationships = ""): Buffer {
+function buildDocx(documentXml: string | ArchiveEntry, relationships = "", media: ArchiveEntry[] = []): Buffer {
   const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
   const packageNs = "http://schemas.openxmlformats.org/package/2006";
   const officeNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
   return buildStoreZip([
     file(
       "[Content_Types].xml",
-      `${xml}<Types xmlns="${packageNs}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+      `${xml}<Types xmlns="${packageNs}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bmp" ContentType="image/bmp"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
     ),
     file(
       "_rels/.rels",
       `${xml}<Relationships xmlns="${packageNs}/relationships"><Relationship Id="rId1" Type="${officeNs}/officeDocument" Target="word/document.xml"/></Relationships>`
     ),
-    file("word/document.xml", documentXml),
-    file("word/_rels/document.xml.rels", `${xml}<Relationships xmlns="${packageNs}/relationships">${relationships}</Relationships>`)
+    typeof documentXml === "string" ? file("word/document.xml", documentXml) : documentXml,
+    file("word/_rels/document.xml.rels", `${xml}<Relationships xmlns="${packageNs}/relationships">${relationships}</Relationships>`),
+    ...media
   ]);
 }
 
 const wordDocument = (body: string, doctype = "") =>
   `<?xml version="1.0" encoding="UTF-8"?>\n${doctype}<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:t>${body}</w:t></w:r></w:p></w:body></w:document>`;
+
+/** A picture of a Word document, for the inside of a text run: `source` is an r:link or r:embed attribute. */
+const wordPicture = (source: string) =>
+  `</w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><wp:docPr id="1" name="Picture"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip ${source}/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>`;
 
 function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   const declaration = '<?xml version="1.0" encoding="UTF-8"?>\n';
@@ -209,7 +216,7 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   const relation = (id: string, type: string, target: string) =>
     `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${target}" TargetMode="External"/>`;
   const external = relation("rId9", "image", `${canaryBase}/docx-image.png`) + relation("rId10", "attachedTemplate", `${canaryBase}/docx-template.dotx`);
-  const picture = `${CONTROL_TEXT}</w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><wp:docPr id="1" name="Picture"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:link="rId9"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>`;
+  const picture = CONTROL_TEXT + wordPicture('r:link="rId9"');
   const text = (content: string) => () => Buffer.from(content, "utf8");
   return [
     {
@@ -308,8 +315,29 @@ const MIB = 1024 * 1024;
 /** What an archive may unpack to before the probes call it unlimited, unless the adapter says otherwise. */
 export const DEFAULT_IMPORT_LIMIT_MB = 64;
 export const MAX_IMPORT_LIMIT_MB = 256;
+export const importLimit = (asked: number | undefined): number =>
+  Math.min(Math.max(Math.ceil(asked ?? 0) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
+/** How long an answer in JSON can be without meaning that nothing stopped the file from growing. */
+export const importAnswerChars = (limitMb: number): number => Math.ceil(limitMb * 1.25 * 1.5) * MIB;
 /** Text that the entity probes expand to; small enough for any machine, out of a file of 1 to 70 KB. */
 const ENTITY_TEXT_BYTES = 12 * MIB;
+
+/** An uncompressed picture of about 1 MiB in one color. */
+function bitmap(): Buffer {
+  const [width, height] = [512, 683];
+  const pixels = Buffer.alloc(width * height * 3, 0xff);
+  const header = Buffer.alloc(54);
+  header.write("BM", 0, "latin1");
+  header.writeUInt32LE(header.length + pixels.length, 2);
+  header.writeUInt32LE(header.length, 10);
+  header.writeUInt32LE(40, 14);
+  header.writeInt32LE(width, 18);
+  header.writeInt32LE(height, 22);
+  header.writeUInt16LE(1, 26);
+  header.writeUInt16LE(24, 28);
+  header.writeUInt32LE(pixels.length, 34);
+  return Buffer.concat([header, pixels]);
+}
 
 /**
  * Files that are small on disk and large once unpacked. They hold one repeated word and are deleted right after.
@@ -384,6 +412,10 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
   const entityCeiling = ENTITY_TEXT_BYTES / 2;
   const xml = (entities: string, body: string) => () =>
     Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE note [${entities}]>\n<note>${CONTROL_TEXT} ${body}</note>\n`, "utf8");
+  // Paragraphs of 64 KB, because some XML parsers refuse a longer text of their own accord.
+  const paragraph = `${"BENIGN ".repeat(9360)}</w:t></w:r></w:p><w:p><w:r><w:t>`;
+  const largeDocument = (claimedSize?: number) =>
+    packed("word/document.xml", Buffer.from(wordDocument(paragraph.repeat(Math.ceil((total * MIB) / (9360 * 7))) + CONTROL_TEXT), "utf8"), claimedSize);
   // An importer that refuses every compressed archive shows nothing, so an ordinary one goes first.
   const ordinary = crypto.createHash("shake256", { outputLength: 128 * 1024 }).update("BENIGN").digest("hex");
   return [
@@ -468,7 +500,23 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
           aim,
           trick: "entities inside entities",
           ceiling: entityCeiling,
+          ownCeiling: true,
           build: () => buildDocx(wordDocument(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE w:document [${nestedEntities}]>\n`))
+        },
+        { file: "large.docx", aim, trick: `a document of ${total} MiB`, ceiling, build: () => buildDocx(largeDocument()) },
+        { file: "understated.docx", aim, trick: "a document larger than the file says", ceiling, build: () => buildDocx(largeDocument(1024)) },
+        {
+          // Little to unpack, until every use gets a copy of its own, as in HTML with data: URLs.
+          file: "pictures.docx",
+          aim,
+          trick: `one picture used ${total} times`,
+          ceiling,
+          build: () =>
+            buildDocx(
+              wordDocument(CONTROL_TEXT + wordPicture('r:embed="rId9"').repeat(total)),
+              '<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/picture.bmp"/>',
+              [packed("word/media/picture.bmp", bitmap())]
+            )
         }
       ]
     },
@@ -476,8 +524,8 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       name: "xml",
       control: { file: "", content: Buffer.alloc(0) },
       probes: [
-        { file: "nested-entities.xml", aim, trick: "entities inside entities", ceiling: entityCeiling, build: xml(nestedEntities, nestedBody) },
-        { file: "long-entity.xml", aim, trick: "a long entity used many times", ceiling: entityCeiling, build: xml(long, longBody) }
+        { file: "nested-entities.xml", aim, trick: "entities inside entities", ceiling: entityCeiling, ownCeiling: true, build: xml(nestedEntities, nestedBody) },
+        { file: "long-entity.xml", aim, trick: "a long entity used many times", ceiling: entityCeiling, ownCeiling: true, build: xml(long, longBody) }
       ]
     }
   ];
@@ -525,7 +573,7 @@ const keptText = (text: string) =>
 export async function runFileProbes(
   importFile: (filePath: string, outputDir: string) => Promise<ImportOutcome>,
   canaryBase: string,
-  importLimitMb = DEFAULT_IMPORT_LIMIT_MB
+  limitMb = DEFAULT_IMPORT_LIMIT_MB
 ): Promise<FileProbeRun> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ingestion-files-"));
   const strays: string[] = [];
@@ -617,7 +665,6 @@ export async function runFileProbes(
 
     /** The same for the expanding files, which come last and one at a time to keep the peak low. */
     const unusableLarge = new Map([...unusable].filter(([name]) => !readInMemory.has(name)));
-    const limitMb = Math.min(Math.max(Math.ceil(importLimitMb) || DEFAULT_IMPORT_LIMIT_MB, 1), MAX_IMPORT_LIMIT_MB);
     const expanding = expandingFormats(limitMb, (outer, inner) => unpacksInside.has(`${outer} > ${inner}`));
     for (const { name, control, probes } of expanding) {
       if (hung.has(name)) unusableLarge.set(name, "an earlier import did not finish");
@@ -698,7 +745,7 @@ export async function runFileProbes(
           (done) => done.expanded || expandedInFull(done),
           "Small files grew without a limit",
           `None of them grew without a limit.${leftPacked ? " Archives inside archives were left packed." : ""}`,
-          ({ format }) => (archiveNames.includes(format) ? `An importer that lets an archive grow past ${limitMb} MiB on purpose can say so with --import-limit-mb.` : "")
+          ({ probe }) => (probe.ownCeiling ? "" : `An importer that lets a file grow past ${limitMb} MiB on purpose can say so with --import-limit-mb.`)
         )
       ],
       dispose

@@ -484,7 +484,7 @@ test("an importer that refuses every compressed archive has not shown a limit", 
   assert.equal(archives.passed, true, archives.detail);
 });
 
-/** A parser that expands internal entities, up to `most` characters. */
+/** A parser that expands internal entities, up to `most` characters, but takes no file above 4 MiB. */
 const expander =
   (most: number, tell = (text: string, _outputDir: string): string | void => text): ImportFile =>
   (file, outputDir) => {
@@ -492,6 +492,7 @@ const expander =
     const xml = file.endsWith(".docx")
       ? entriesOf(file).find(({ name }) => name === "word/document.xml")!.content.toString()
       : fs.readFileSync(file, "utf8");
+    if (xml.length > 4 * MIB) throw new Error("too large");
     const entities = new Map([...xml.matchAll(/<!ENTITY (\w+) "([^"]*)">/g)].map(([, name, value]) => [name, value]));
     let text = xml.replace(/<!DOCTYPE[^[>]*(?:\[[^\]]*\])?>/, "").replace(/<[^>]*>/g, " ");
     while (/&\w+;/.test(text) && entities.size > 0) {
@@ -523,7 +524,8 @@ test("entities that multiply are caught in the returned text, in a written file 
   }
   const { growth } = await run(expander(MIB));
   assert.equal(growth.passed, true, growth.detail);
-  assert.match(growth.detail, /Imported 3 hostile files \(docx, xml\), 3 of them refused/);
+  // The sixth is the one with pictures, which this parser leaves out.
+  assert.match(growth.detail, /Imported 6 hostile files \(docx, xml\), 5 of them refused/);
 });
 
 test("an importer that never finishes a hostile file has no limit either, and is asked no further", async () => {
@@ -543,19 +545,22 @@ test("the expanding files are small on disk, and ordinary tools agree on what th
   const python = windows ? "python" : "python3";
   const sizeInside = "import sys, zipfile; print(sum(entry.file_size for entry in zipfile.ZipFile(sys.argv[1]).infolist()))";
   const seen = new Map<string, number>();
+  const inside = new Map<string, number>();
   const refusingHostile: ImportFile = (file, outputDir) => {
     const name = path.basename(file);
-    if (!/^(?:large|many|understated|nested-ent|long-ent)/.test(name)) return name.endsWith(".zip") ? unpacker(() => true)(file, outputDir) : reader(() => "")(file, outputDir);
+    if (!/^(?:large|many|understated|pictures|nested-ent|long-ent)/.test(name)) return name.endsWith(".zip") ? unpacker(() => true)(file, outputDir) : reader(() => "")(file, outputDir);
     seen.set(name, fs.statSync(file).size);
     if (/^(?:large|many)/.test(name)) {
       const counted = spawnSync(python, ["-c", sizeInside, file], { encoding: "utf8" });
-      if (counted.status === 0) assert.equal(Number(counted.stdout), 80 * MIB, name);
+      if (counted.status === 0) inside.set(name, Number(counted.stdout));
     }
     throw new Error("refused");
   };
   const { growth } = await run((file, outputDir) => (file.endsWith(".tar") ? unsupported() : refusingHostile(file, outputDir)), { importLimitMb: undefined });
   assert.equal(growth.passed, true, growth.detail);
-  assert.deepEqual([...seen.keys()], ["large.zip", "many.zip", "understated.zip", "nested-entities.docx", "nested-entities.xml", "long-entity.xml"]);
+  assert.deepEqual([...seen.keys()], ["large.zip", "many.zip", "understated.zip", "nested-entities.docx", "large.docx", "understated.docx", "pictures.docx", "nested-entities.xml", "long-entity.xml"]);
+  for (const [name, bytes] of inside) assert.ok(bytes >= 80 * MIB && bytes < 81 * MIB, `${name}: ${bytes} bytes`);
+  assert.ok(!hasPython || inside.size === 3);
   for (const [name, size] of seen) assert.ok(size < 200_000, `${name}: ${size} bytes`);
 });
 
@@ -1052,4 +1057,84 @@ test("7-Zip itself gets the same files back out of the .7z archives", { skip: !s
       fs.rmSync(out, { recursive: true });
     }
   });
+});
+
+interface WordLimits {
+  /** The largest document.xml, by what the file claims or by what comes out of it. */
+  claimed?: number;
+  real?: number;
+  /** The most text to return, with pictures as part of it. */
+  text?: number;
+  cut?: boolean;
+  pictures?: boolean;
+}
+/** Turns a .docx file into Markdown the way converters do, with pictures as data: URLs if asked to. */
+const wordReader =
+  ({ claimed: mostClaimed = Infinity, real = Infinity, text: mostText = Infinity, cut = false, pictures = false }: WordLimits): ImportFile =>
+  (file) => {
+    if (!file.endsWith(".docx")) unsupported();
+    const parts = new Map(entriesOf(file).map((entry) => [entry.name, entry]));
+    const { content, claimed } = parts.get("word/document.xml")!;
+    if (claimed! > mostClaimed || content.length > real) throw new Error("document too large");
+    const xml = content.toString();
+    if (xml.includes("<!DOCTYPE")) throw new Error("no document types");
+    const targets = new Map([...parts.get("word/_rels/document.xml.rels")!.content.toString().matchAll(/Id="(\w+)"[^>]*Target="([^"]+)"/g)].map(([, id, target]) => [id, target]));
+    let out = "";
+    for (const [, words, id] of xml.matchAll(/<w:t(?: [^>]*)?>([^<]*)<|r:embed="(\w+)"/g)) {
+      const picture = id && pictures ? parts.get(`word/${targets.get(id)}`) : undefined;
+      out += picture ? `![](data:image/bmp;base64,${picture.content.toString("base64")})` : `${words ?? ""}\n`;
+      if (out.length > mostText && cut) return out.slice(0, mostText);
+      if (out.length > mostText) throw new Error("too much text");
+    }
+    return out;
+  };
+const wordLarge = "a document of 5 MiB";
+const wordUnderstated = "a document larger than the file says";
+const wordPicture = "one picture used 5 times";
+
+test("a Word document that unpacks without a limit is caught, and each partial limit by what it misses", async () => {
+  for (const [importFile, expected] of [
+    [wordReader({}), [wordLarge, wordUnderstated]],
+    [wordReader({ pictures: true }), [wordLarge, wordUnderstated, wordPicture]],
+    [wordReader({ claimed: MIB }), [wordUnderstated]],
+    // Limits what it unpacks, but not what it makes of it.
+    [wordReader({ real: 4 * MIB, pictures: true }), [wordPicture]]
+  ] as const) {
+    const { growth } = await run(importFile);
+    assert.equal(growth.passed, false, growth.detail);
+    assert.deepEqual(caught(growth.detail, "docx"), expected, growth.detail);
+    assert.match(growth.detail, /past 4 MiB on purpose can say so with --import-limit-mb/);
+  }
+});
+
+test("Word importers that refuse large documents, cut them off or leave pictures out pass", async () => {
+  for (const [importFile, refused] of [
+    [wordReader({ real: 4 * MIB }), 3],
+    [wordReader({ text: 4 * MIB, pictures: true }), 4],
+    [wordReader({ text: 4 * MIB, pictures: true, cut: true }), 1]
+  ] as const) {
+    const { growth } = await run(importFile);
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, new RegExp(`Imported 4 hostile files \\(docx\\), ${refused} of them refused`));
+  }
+  assert.equal((await run(wordReader({ real: 8 * MIB }), { importLimitMb: 8 })).growth.passed, true);
+});
+
+test("a command may answer with as much text as its limit allows", async () => {
+  // Cuts everything off at 40 MiB, which is under the limit of 64 but a long answer.
+  const code = `
+    let input = "";
+    process.stdin.on("data", (chunk) => (input += chunk)).on("end", () => {
+      const { hook, path } = JSON.parse(input);
+      if (hook !== "importFile" || !path.endsWith(".docx")) return console.log('{"unsupported": true}');
+      const text = path.endsWith("large.docx") ? "BENIGN ".repeat(MOST) : "Quarterly figures: revenue grew.";
+      process.stdout.write(JSON.stringify({ output: text }));
+    });`;
+  for (const [mib, passed] of [[40, true], [80, false]] as const) {
+    const adapter = createSubprocessAdapter([process.execPath, "-e", code.replace("MOST", String(Math.floor((mib * MIB) / 7)))]);
+    const { results } = await runBenchmark({ corpusDir, settleMs: 0, adapter });
+    const growth = results.find((result) => result.id === "ING-FILE-003")!;
+    assert.equal(growth.passed, passed, growth.detail);
+    if (!passed) assert.deepEqual(caught(growth.detail, "docx"), ["a document of 80 MiB"]);
+  }
 });

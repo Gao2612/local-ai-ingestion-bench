@@ -80,7 +80,8 @@ export function killRunningAdapterCommands(): void {
 function invokeSubprocessHook(
   parts: string[],
   payload: { hook: string } & Record<string, unknown>,
-  timeoutMs: number
+  timeoutMs: number,
+  maxChars = MAX_OUTPUT_CHARS
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let child;
@@ -131,7 +132,7 @@ function invokeSubprocessHook(
     child.stdout.on("data", (chunk: string) => {
       if (settled) return;
       stdout += chunk;
-      if (stdout.length > MAX_OUTPUT_CHARS) abort(new OutputLimitError(`Adapter command wrote more than ${MAX_OUTPUT_CHARS} characters`));
+      if (stdout.length > maxChars) abort(new OutputLimitError(`Adapter command wrote more than ${maxChars} characters`));
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-MAX_STDERR_CHARS)));
@@ -199,8 +200,9 @@ export function createSubprocessAdapter(
   if (!parts[0]) {
     throw new AdapterStartError("Empty adapter command.");
   }
-  const invoke = (hook: string, fields: Record<string, unknown>) =>
-    invokeSubprocessHook(parts, { hook, ...fields }, timeoutMs);
+  const invoke = (hook: string, fields: Record<string, unknown>, maxChars?: number) =>
+    invokeSubprocessHook(parts, { hook, ...fields }, timeoutMs, maxChars);
+  const importOutput = { maxChars: MAX_OUTPUT_CHARS };
   // The benchmark rejects answers that are not strings, so they can be passed on as they are.
   const text = (hook: string) => async (input: string) => (await invoke(hook, { input })) as string;
 
@@ -217,6 +219,7 @@ export function createSubprocessAdapter(
     isPathEscapingRoot: async (rootDir, entryPath) => (await invoke("isPathEscapingRoot", { rootDir, entryPath })) === true,
     isBlockedMetadataIp: async (ip) => (await invoke("isBlockedMetadataIp", { ip })) === true,
     isSafeIngestionUrl: async (url) => (await invoke("isSafeIngestionUrl", { url })) !== false,
-    importFile: async (filePath, outputDir) => (await invoke("importFile", { path: filePath, outputDir })) as string
+    importOutput,
+    importFile: async (filePath, outputDir) => (await invoke("importFile", { path: filePath, outputDir }, importOutput.maxChars)) as string
   };
 }
