@@ -1371,7 +1371,8 @@ const rarTools = [
     .slice(0, 1)
     .map((tool) => ({ tool, args: (file: string, out: string) => ["-xf", file, "-C", out], unsized: false }))
 ];
-test("ordinary tools get the same files back out of the .rar archives", { skip: rarTools.length === 0 && "no tool that reads .rar installed" }, async () => {
+test("ordinary tools get the same files back out of the .rar archives", { skip: rarTools.length === 0 && "no tool that reads .rar installed" }, async (t) => {
+  t.diagnostic(`read back by ${rarTools.map(({ tool }) => tool).join(" and ")}`);
   await withTempFolder("rar", async (folder) => {
     const archive = path.join(folder, "made.rar");
     for (const { tool, args, unsized } of rarTools) {
