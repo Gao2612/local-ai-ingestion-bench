@@ -287,7 +287,14 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    host.endsWith(".home.arpa")
+    host.endsWith(".home.arpa") ||
+    // Router and intranet naming (.lan/.home/.corp/.localdomain) is never
+    // delegated in public DNS either; the dot in it defeats the single-label
+    // rule below, so name the suffixes.
+    host.endsWith(".lan") ||
+    host.endsWith(".home") ||
+    host.endsWith(".corp") ||
+    host.endsWith(".localdomain")
   ) {
     return false;
   }
