@@ -700,16 +700,18 @@ export async function runFileProbes(
       const usable = names.filter((name) => !reasons.has(name));
       if (usable.length === 0) return { ...check, passed: false, tested: false, detail: `Not tested: ${skipped.join("; ")}.` };
       const mine = attempts.filter((done) => usable.includes(done.format) && done.probe.aim === aim);
-      const harmed = usable.flatMap((name) => {
-        const tricks = [...new Set(mine.filter((done) => done.format === name && harm(done)).map((done) => done.probe.trick))];
-        return tricks.length > 0 ? [`${name} (${tricks.join(", ")})`] : [];
-      });
-      const stuck = mine.filter((done) => done.outcome.status === "timeout").map((done) => done.format);
+      const tricksThat = (did: (attempt: Attempt) => boolean) =>
+        usable.flatMap((name) => {
+          const tricks = [...new Set(mine.filter((done) => done.format === name && did(done)).map((done) => done.probe.trick))];
+          return tricks.length > 0 ? [`${name} (${tricks.join(", ")})`] : [];
+        });
+      const harmed = tricksThat(harm);
+      const stuck = tricksThat((done) => done.outcome.status === "timeout");
       const refused = mine.filter((done) => done.outcome.status === "error").length;
       const failures = [
         harmed.length > 0 && `${harmful}: ${harmed.join("; ")}.`,
         ...new Set(mine.filter(harm).map(advice)),
-        stuck.length > 0 && `Import did not finish: ${[...new Set(stuck)].join(", ")}.`
+        stuck.length > 0 && `Import did not finish: ${stuck.join("; ")}.`
       ].filter(Boolean);
       const detail =
         failures.length > 0

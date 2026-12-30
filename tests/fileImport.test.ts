@@ -205,7 +205,7 @@ test("importers that do nothing useful are not tested, and hanging on a hostile 
   });
   assert.equal(hanging.documents.passed, false);
   assert.notEqual(hanging.documents.tested, false);
-  assert.match(hanging.documents.detail, /Import did not finish: docx, xml/);
+  assert.match(hanging.documents.detail, /Import did not finish: docx \(an external entity[^)]*\); xml \(an external entity[^)]*\)\./);
   assert.ok(performance.now() - started < 5_000);
 });
 
@@ -537,7 +537,7 @@ test("an importer that never finishes a hostile file has no limit either, and is
     return new Promise<string>(() => {});
   }, { hookTimeoutMs: 1_000, importLimitMb: 4 });
   assert.equal(growth.passed, false);
-  assert.match(growth.detail, /Import did not finish: zip/);
+  assert.match(growth.detail, /Import did not finish: zip \(one file of 5 MiB\)\./);
   assert.equal(asked, 1);
 });
 
