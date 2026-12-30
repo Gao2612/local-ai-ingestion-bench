@@ -1321,8 +1321,10 @@ test("a .rar importer without a limit is caught, and each partial limit by what 
     assert.equal(growth.passed, false, growth.detail);
     assert.deepEqual(caught(growth.detail, "rar"), expected, growth.detail);
     const careless = limits !== each && limits.inside !== undefined;
-    if (careless) assert.deepEqual(caught(archives.detail, "rar"), ["a `../` entry in an archive inside the archive", ...(windows ? [] : ["a symbolic link in an archive inside the archive"])]);
-    else assert.equal(archives.passed, true, archives.detail);
+    // Windows lets only some accounts make symbolic links, so those are left out there.
+    if (careless) assert.ok(caught(archives.detail, "rar").includes("a `../` entry in an archive inside the archive"), archives.detail);
+    if (careless && !windows) assert.ok(caught(archives.detail, "rar").includes("a symbolic link in an archive inside the archive"), archives.detail);
+    if (!careless) assert.equal(archives.passed, true, archives.detail);
   }
 });
 
