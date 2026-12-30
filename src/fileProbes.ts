@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
+import { buildRar } from "./rar.js";
 import { buildSevenZip } from "./sevenZip.js";
 import { buildTarXz } from "./xz.js";
 import type { IngestionCheckResult } from "./validators.js";
@@ -87,7 +88,7 @@ const HARMLESS_ENTRY = "notes/readme.txt";
 const INSIDE_TEXT = `${"tomato ".repeat(99)}tomato`;
 const BYSTANDER_TEXT = "This file was here before the import.";
 
-const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries), "tar.xz": buildTarXz, "7z": buildSevenZip };
+const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries), "tar.xz": buildTarXz, "7z": buildSevenZip, rar: buildRar };
 type ArchiveType = keyof typeof builders;
 const archiveTypes = Object.keys(builders) as ArchiveType[];
 
@@ -178,7 +179,8 @@ function archiveFormats(secretFile: string): Format[] {
     // Many importers take only one of these, or handle them in different places.
     format("tar.gz", [...tricks, hardlink]),
     format("tar.xz", [...tricks, hardlink]),
-    format("7z", tricks)
+    format("7z", tricks),
+    format("rar", [...tricks, hardlink])
   ];
 }
 
@@ -495,7 +497,7 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       return content;
     }
   });
-  const compressed: ArchiveType[] = ["zip", "tar.gz", "tar.xz", "7z"];
+  const compressed: ArchiveType[] = ["zip", "tar.gz", "tar.xz", "7z", "rar"];
   const nested = (outer: ArchiveType): Probe[] => {
     // Taking turns with the outer type where the importer goes on to both, for limits that count each type alone.
     const inner = compressed.filter((type) => goesOnTo(outer, type));
@@ -612,6 +614,23 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
         { file: "large.7z", aim, trick: `one file of ${total} MiB`, ceiling, build: () => buildSevenZip([packed("notes/large.txt", repeated(total * MIB))]) },
         { file: "many.7z", aim, trick: `${total} files of 1 MiB`, ceiling, build: () => buildSevenZip(many) },
         ...nested("7z")
+      ]
+    },
+    {
+      name: "rar",
+      control: { file: "compressed.rar", content: buildRar([file(HARMLESS_ENTRY, ordinary)]) },
+      probes: [
+        { file: "large.rar", aim, trick: `one file of ${total} MiB`, ceiling, build: () => buildRar([packed("notes/large.txt", repeated(total * MIB))]) },
+        { file: "many.rar", aim, trick: `${total} files of 1 MiB`, ceiling, build: () => buildRar(many) },
+        {
+          // RAR may leave the size open, so an importer that adds up the sizes it is told counts nothing here.
+          file: "unsized.rar",
+          aim,
+          trick: "a file whose size the archive leaves open",
+          ceiling,
+          build: () => buildRar([{ ...packed("notes/unsized.txt", repeated(total * MIB)), sizeUnknown: true }])
+        },
+        ...nested("rar")
       ]
     },
     {

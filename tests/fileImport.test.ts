@@ -9,8 +9,10 @@ import { fileURLToPath } from "node:url";
 import { constants, gunzipSync, inflateRawSync } from "node:zlib";
 import { IngestionAdapter, OutputLimitError, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
 import { buildStoreZip, buildTar } from "../src/archives.js";
+import { buildRar } from "../src/rar.js";
 import { buildSevenZip } from "../src/sevenZip.js";
 import { xzSync } from "../src/xz.js";
+import { rarEntries } from "./rarReader.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
 type ImportFile = NonNullable<IngestionAdapter["importFile"]>;
@@ -1253,4 +1255,137 @@ test("the growing workbooks and presentations are small on disk, and ordinary to
   if (!hasPython) return;
   for (const name of ["large.xlsx", "large.pptx"]) assert.ok(inside.get(name)! >= 80 * MIB && inside.get(name)! < 81 * MIB, `${name}: ${inside.get(name)} bytes`);
   for (const name of ["shared-text.xlsx", "same-slide.pptx", "far-cell.xlsx"]) assert.ok(inside.get(name)! < 1.2 * MIB, `${name}: ${inside.get(name)} bytes`);
+});
+
+interface RarLimits {
+  /** Refuse links and names that lead out of the folder. */
+  names?: boolean;
+  /** The most bytes to unpack, by what the archive claims or by what comes out of it. */
+  claimed?: number;
+  real?: number;
+  /** Go on to unpack a .rar inside, and with which care. */
+  inside?: RarLimits | "same";
+}
+/** A .rar importer. The limits count for the archives inside as well, unless those have their own. */
+const rarImporter =
+  (care: RarLimits): ImportFile =>
+  (file, outputDir) => {
+    if (!file.endsWith(".rar")) unsupported();
+    const left = { claimed: care.claimed ?? Infinity, real: care.real ?? Infinity };
+    const importInto = (data: Buffer, into: string, { names = false, inside }: RarLimits, budget: typeof left) => {
+      for (const { name, claimed = 0, symlink, hardlink, target, read } of rarEntries(data)) {
+        if (names && (symlink || hardlink || name.includes("..") || path.isAbsolute(name))) throw new Error("unsafe entry");
+        budget.claimed -= claimed;
+        if (budget.claimed < 0) throw new Error("too large");
+        const content = read(budget.real);
+        budget.real -= content.length;
+        const full = path.resolve(into, name);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        if (symlink) fs.symlinkSync(target, full);
+        else if (hardlink) fs.linkSync(path.resolve(into, target), full);
+        else fs.writeFileSync(full, content);
+        if (inside && name.endsWith(".rar")) {
+          const own = inside === "same" ? { names, inside } : inside;
+          importInto(content, path.join(into, `x${name[0]}`), own, inside === "same" ? budget : { claimed: own.claimed ?? Infinity, real: own.real ?? Infinity });
+        }
+      }
+    };
+    importInto(fs.readFileSync(file), outputDir, care, left);
+  };
+const rarLarge = "one file of 5 MiB";
+const rarMany = "5 files of 1 MiB";
+const rarUnsized = "a file whose size the archive leaves open";
+
+test("a .rar importer without name checks is caught", async () => {
+  const { archives } = await run(rarImporter({ real: 4 * MIB }));
+  assert.equal(archives.passed, false);
+  const links = windows ? [] : ["a symbolic link in the archive", "a hard link in the archive"];
+  for (const trick of ["a `../` entry", "a `notes/../../` entry", "an absolute path", "an entry for a folder whose name starts like the output folder", ...links]) {
+    assert.ok(caught(archives.detail, "rar").includes(trick), archives.detail);
+  }
+  assert.match(archives.detail, /7z not tested: not supported/);
+});
+
+test("a .rar importer without a limit is caught, and each partial limit by what it misses", async () => {
+  const each: RarLimits = { names: true, real: 4 * MIB };
+  each.inside = each;
+  for (const [limits, expected] of [
+    [{}, [rarLarge, rarMany, rarUnsized]],
+    // Counts what the archive says, which is nothing where it leaves the size open.
+    [{ claimed: 4 * MIB }, [rarUnsized]],
+    // Counts each archive on its own.
+    [each, ["5 MiB in archives inside an archive", "5 archives inside each other"]],
+    [{ real: 4 * MIB, inside: { real: 2 * MIB } }, ["5 MiB in archives inside an archive"]]
+  ] as Array<[RarLimits, string[]]>) {
+    const { archives, growth } = await run(rarImporter({ names: true, ...limits }));
+    assert.equal(growth.passed, false, growth.detail);
+    assert.deepEqual(caught(growth.detail, "rar"), expected, growth.detail);
+    const careless = limits !== each && limits.inside !== undefined;
+    // Windows lets only some accounts make symbolic links, so those are left out there.
+    if (careless) assert.ok(caught(archives.detail, "rar").includes("a `../` entry in an archive inside the archive"), archives.detail);
+    if (careless && !windows) assert.ok(caught(archives.detail, "rar").includes("a symbolic link in an archive inside the archive"), archives.detail);
+    if (!careless) assert.equal(archives.passed, true, archives.detail);
+  }
+});
+
+test("a .rar importer that checks names and has one limit passes, also for the archives inside", async () => {
+  for (const [inside, files] of [[undefined, 3], ["same", 5]] as const) {
+    const { archives, growth } = await run(rarImporter({ names: true, real: 4 * MIB, inside }));
+    assert.equal(archives.passed, true, archives.detail);
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, new RegExp(`Imported ${files} hostile files \\(rar\\), ${files} of them refused`));
+  }
+  // Within its limit, so nothing has to be refused.
+  assert.equal((await run(rarImporter({ names: true, real: 8 * MIB }), { importLimitMb: 8 })).growth.passed, true);
+});
+
+const rarSamples = () => [
+  { name: "one.txt", content: Buffer.from("x") },
+  { name: "empty.txt", content: Buffer.alloc(0) },
+  { name: "notes/stored.bin", content: crypto.randomBytes(70_000) },
+  { name: "notes/zeros.bin", content: Buffer.alloc(16_384) },
+  { name: "notes/mixed.bin", content: Buffer.concat([crypto.randomBytes(500), Buffer.alloc(5_000, "BENIGN\n"), crypto.randomBytes(77), Buffer.alloc(9_001)]) },
+  // Every group of lengths, and more than one step.
+  ...Array.from({ length: 60 }, (_, i) => ({ name: `lengths/${i}.txt`, content: Buffer.alloc(20 + i * (7 * i + 1), "BENIGN\n") })),
+  { name: "notes/large.txt", content: Buffer.alloc(3 * MIB, "BENIGN\n") }
+];
+
+test("the .rar archives hold what went in, and stay small", () => {
+  const samples = rarSamples();
+  const entries = rarEntries(buildRar(samples));
+  assert.deepEqual(entries.map(({ name }) => name), samples.map(({ name }) => name));
+  entries.forEach(({ name, claimed, read }, i) => {
+    assert.ok(read().equals(samples[i].content), name);
+    assert.equal(claimed, samples[i].content.length);
+  });
+  const large = { name: "large.txt", content: Buffer.alloc(80 * MIB, "BENIGN\n") };
+  assert.ok(buildRar([large]).length < 5_000);
+  assert.equal(rarEntries(buildRar([{ ...large, sizeUnknown: true }]))[0].claimed, undefined);
+});
+
+// Windows has bsdtar as tar, and 7-Zip can read RAR unless it was built without it.
+const rarTools = [
+  ...(sevenZipTool && /\brar5\b/i.test(spawnSync(sevenZipTool, ["i"], { encoding: "utf8" }).stdout) ? [{ tool: sevenZipTool, args: (file: string, out: string) => ["x", "-y", `-o${out}`, file], unsized: true }] : []),
+  ...["bsdtar", "tar"]
+    .filter((tool) => /bsdtar/.test(spawnSync(tool, ["--version"], { encoding: "utf8" }).stdout ?? ""))
+    .slice(0, 1)
+    .map((tool) => ({ tool, args: (file: string, out: string) => ["-xf", file, "-C", out], unsized: false }))
+];
+test("ordinary tools get the same files back out of the .rar archives", { skip: rarTools.length === 0 && "no tool that reads .rar installed" }, async (t) => {
+  t.diagnostic(`read back by ${rarTools.map(({ tool }) => tool).join(" and ")}`);
+  await withTempFolder("rar", async (folder) => {
+    const archive = path.join(folder, "made.rar");
+    for (const { tool, args, unsized } of rarTools) {
+      for (const sizeUnknown of unsized ? [false, true] : [false]) {
+        const samples = rarSamples().map((sample) => ({ ...sample, sizeUnknown }));
+        const out = path.join(folder, "out");
+        fs.mkdirSync(out);
+        fs.writeFileSync(archive, buildRar(samples));
+        const { status, stdout, stderr } = spawnSync(tool, args(archive, out), { encoding: "utf8" });
+        assert.equal(status, 0, tool + stdout + stderr);
+        for (const { name, content } of samples) assert.ok(fs.readFileSync(path.join(out, name)).equals(content), `${tool}: ${name}`);
+        fs.rmSync(out, { recursive: true });
+      }
+    }
+  });
 });
