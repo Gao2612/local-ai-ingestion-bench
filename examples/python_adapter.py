@@ -112,7 +112,7 @@ def is_safe_url(raw):
     host = (parts.hostname or "").rstrip(".").lower()
     if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc:
         return False
-    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".home.arpa")):
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".home.arpa", ".lan", ".home", ".corp", ".localdomain")):
         return False
     try:
         # Browsers and many HTTP clients also read 127.1, 2130706433 and 0x7f.0.0.1 as IPv4 addresses.
