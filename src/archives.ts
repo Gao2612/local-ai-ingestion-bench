@@ -26,12 +26,14 @@ export interface ArchiveEntry {
   /** File content, or the target when the entry is a link. */
   content: Buffer;
   symlink?: boolean;
-  /** Only TAR has hard links. */
+  /** TAR and RAR only. */
   hardlink?: boolean;
   /** ZIP only: stores the content compressed. */
   deflate?: boolean;
   /** ZIP only: the unpacked size the archive claims, when that is not the real one. */
   claimedSize?: number;
+  /** RAR only: the archive does not say how large the file is. */
+  sizeUnknown?: boolean;
 }
 
 /** Writes a PKZIP archive, uncompressed unless an entry asks for it; entry names are stored exactly as given. */
