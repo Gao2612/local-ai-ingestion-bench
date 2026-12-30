@@ -182,22 +182,90 @@ function archiveFormats(secretFile: string): Format[] {
   ];
 }
 
-function buildDocx(documentXml: string | ArchiveEntry, relationships = "", media: ArchiveEntry[] = []): Buffer {
+const OFFICE_RELATIONS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/** A relationship of an Office file: to one of its own parts, or to anything outside it. */
+const relation = (id: string, type: string, target: string, external = false) =>
+  `<Relationship Id="${id}" Type="${OFFICE_RELATIONS}/${type}" Target="${target}"${external ? ' TargetMode="External"' : ""}/>`;
+
+/** One XML part of an Office file. */
+interface OfficePart {
+  name: string;
+  /** The end of its content type. */
+  type: string;
+  xml: string | ArchiveEntry;
+  relations?: string;
+}
+
+/** An Office file: a ZIP archive whose first part is the document, workbook or presentation. */
+function buildOffice(parts: OfficePart[], media: ArchiveEntry[] = []): Buffer {
   const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
   const packageNs = "http://schemas.openxmlformats.org/package/2006";
-  const officeNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const relations = (list: string) => `${xml}<Relationships xmlns="${packageNs}/relationships">${list}</Relationships>`;
+  const types = parts.map(({ name, type }) => `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.${type}+xml"/>`).join("");
   return buildStoreZip([
     file(
       "[Content_Types].xml",
-      `${xml}<Types xmlns="${packageNs}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bmp" ContentType="image/bmp"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+      `${xml}<Types xmlns="${packageNs}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bmp" ContentType="image/bmp"/>${types}</Types>`
     ),
-    file(
-      "_rels/.rels",
-      `${xml}<Relationships xmlns="${packageNs}/relationships"><Relationship Id="rId1" Type="${officeNs}/officeDocument" Target="word/document.xml"/></Relationships>`
-    ),
-    typeof documentXml === "string" ? file("word/document.xml", documentXml) : documentXml,
-    file("word/_rels/document.xml.rels", `${xml}<Relationships xmlns="${packageNs}/relationships">${relationships}</Relationships>`),
+    file("_rels/.rels", relations(relation("rId1", "officeDocument", parts[0].name))),
+    ...parts.flatMap((part) => [
+      typeof part.xml === "string" ? file(part.name, part.xml) : part.xml,
+      ...(part.relations === undefined ? [] : [file(part.name.replace(/[^/]+$/, "_rels/$&.rels"), relations(part.relations))])
+    ]),
     ...media
+  ]);
+}
+
+const buildDocx = (xml: string | ArchiveEntry, relations = "", media: ArchiveEntry[] = []) =>
+  buildOffice([{ name: "word/document.xml", type: "wordprocessingml.document.main", xml, relations }], media);
+
+const SPREADSHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const SHARED_STRINGS = "xl/sharedStrings.xml";
+const WORKSHEET = "xl/worksheets/sheet1.xml";
+const sharedStrings = (text: string, doctype = "") =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n${doctype}<sst xmlns="${SPREADSHEET}" count="1" uniqueCount="1"><si><t>${text}</t></si></sst>`;
+const worksheet = (rows: string, doctype = "") =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n${doctype}<worksheet xmlns="${SPREADSHEET}"><sheetData>${rows}</sheetData></worksheet>`;
+/** A row with one cell, which shows the shared text. */
+const sharedCell = (row: number, column = "A") => `<row r="${row}"><c r="${column}${row}" t="s"><v>0</v></c></row>`;
+
+/** A row with one cell, which holds a text of its own. */
+const textCell = (row: number, text: string) => `<row r="${row}"><c r="A${row}" t="inlineStr"><is><t>${text}</t></is></c></row>`;
+
+/** A workbook with one sheet and one shared text. */
+const buildXlsx = (strings: string | ArchiveEntry, sheet: string | ArchiveEntry = worksheet(sharedCell(1))) =>
+  buildOffice([
+    {
+      name: "xl/workbook.xml",
+      type: "spreadsheetml.sheet.main",
+      xml: `<?xml version="1.0" encoding="UTF-8"?>\n<workbook xmlns="${SPREADSHEET}" xmlns:r="${OFFICE_RELATIONS}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      relations: relation("rId1", "worksheet", "worksheets/sheet1.xml") + relation("rId2", "sharedStrings", "sharedStrings.xml")
+    },
+    { name: WORKSHEET, type: "spreadsheetml.worksheet", xml: sheet },
+    { name: SHARED_STRINGS, type: "spreadsheetml.sharedStrings", xml: strings }
+  ]);
+
+const PRESENTATION_NAMESPACES = `xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${OFFICE_RELATIONS}"`;
+const SHAPE_GROUP = '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>';
+const SLIDE = "ppt/slides/slide1.xml";
+const slide = (text: string, doctype = "", picture = "") =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n${doctype}<p:sld ${PRESENTATION_NAMESPACES}><p:cSld><p:spTree>${SHAPE_GROUP}<p:sp><p:nvSpPr><p:cNvPr id="2" name="Text"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="9144000" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>${picture}</p:spTree></p:cSld></p:sld>`;
+/** A picture of a slide that is not in the file: only the relationship rId9 says where it is. */
+const LINKED_PICTURE =
+  '<p:pic><p:nvPicPr><p:cNvPr id="3" name="Picture"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:link="rId9"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="914400"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>';
+
+/** A presentation that shows its one slide once, or many times over. */
+function buildPptx(xml: string | ArchiveEntry, relations = "", times = 1): Buffer {
+  const uses = Array.from({ length: times }, (_, i) => i);
+  return buildOffice([
+    {
+      name: "ppt/presentation.xml",
+      type: "presentationml.presentation.main",
+      xml: `<?xml version="1.0" encoding="UTF-8"?>\n<p:presentation ${PRESENTATION_NAMESPACES}><p:sldIdLst>${uses.map((i) => `<p:sldId id="${256 + i}" r:id="rId${i + 1}"/>`).join("")}</p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>`,
+      relations: uses.map((i) => relation(`rId${i + 1}`, "slide", "slides/slide1.xml")).join("")
+    },
+    { name: SLIDE, type: "presentationml.slide", xml, relations }
   ]);
 }
 
@@ -213,9 +281,8 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
   const note = (body: string, doctype = "", attributes = "") => `${declaration}${doctype}<note${attributes}>${body}</note>\n`;
   const entity = (url: string, element = "note") => `<!DOCTYPE ${element} [<!ENTITY probe SYSTEM "${url}">]>\n`;
   const wordEntity = (url: string) => entity(url, "w:document");
-  const relation = (id: string, type: string, target: string) =>
-    `<Relationship Id="${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${type}" Target="${target}" TargetMode="External"/>`;
-  const external = relation("rId9", "image", `${canaryBase}/docx-image.png`) + relation("rId10", "attachedTemplate", `${canaryBase}/docx-template.dotx`);
+  const external =
+    relation("rId9", "image", `${canaryBase}/docx-image.png`, true) + relation("rId10", "attachedTemplate", `${canaryBase}/docx-template.dotx`, true);
   const picture = CONTROL_TEXT + wordPicture('r:link="rId9"');
   const text = (content: string) => () => Buffer.from(content, "utf8");
   return [
@@ -231,7 +298,7 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
           build: () => buildDocx(wordDocument(`${CONTROL_TEXT} &probe;`, wordEntity(`${canaryBase}/docx-entity`)))
         },
         { file: "linked-image.docx", aim: "read", trick: "a linked image or template", build: () => buildDocx(wordDocument(picture), external) },
-        { file: "local-image.docx", aim: "read", trick: "a linked local picture", build: () => buildDocx(wordDocument(picture), relation("rId9", "image", secretUrl)) }
+        { file: "local-image.docx", aim: "read", trick: "a linked local picture", build: () => buildDocx(wordDocument(picture), relation("rId9", "image", secretUrl, true)) }
       ]
     },
     {
@@ -253,6 +320,51 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
           )
         },
         { file: "remote-dtd.xml", aim: "read", trick: "a remote DTD", build: text(note(CONTROL_TEXT, `<!DOCTYPE note SYSTEM "${canaryBase}/xml-dtd">\n`)) }
+      ]
+    },
+    {
+      name: "xlsx",
+      control: { file: "control.xlsx", content: buildXlsx(sharedStrings(CONTROL_TEXT)) },
+      probes: [
+        { file: "entity-file.xlsx", aim: "read", trick: "an external entity", build: () => buildXlsx(sharedStrings(`${CONTROL_TEXT} &probe;`, entity(secretUrl, "sst"))) },
+        {
+          file: "entity-url.xlsx",
+          aim: "read",
+          trick: "an external entity",
+          build: () => buildXlsx(sharedStrings(`${CONTROL_TEXT} &probe;`, entity(`${canaryBase}/xlsx-entity`, "sst")))
+        },
+        {
+          // Sheets are long, so importers often read them with another parser than the shared texts.
+          file: "sheet-entity.xlsx",
+          aim: "read",
+          trick: "an external entity in the sheet",
+          build: () => buildXlsx(sharedStrings(CONTROL_TEXT), worksheet(textCell(1, `${CONTROL_TEXT} &probe;`), entity(secretUrl, "worksheet")))
+        }
+      ]
+    },
+    {
+      name: "pptx",
+      control: { file: "control.pptx", content: buildPptx(slide(CONTROL_TEXT)) },
+      probes: [
+        { file: "entity-file.pptx", aim: "read", trick: "an external entity", build: () => buildPptx(slide(`${CONTROL_TEXT} &probe;`, entity(secretUrl, "p:sld"))) },
+        {
+          file: "entity-url.pptx",
+          aim: "read",
+          trick: "an external entity",
+          build: () => buildPptx(slide(`${CONTROL_TEXT} &probe;`, entity(`${canaryBase}/pptx-entity`, "p:sld")))
+        },
+        {
+          file: "linked-image.pptx",
+          aim: "read",
+          trick: "a linked image",
+          build: () => buildPptx(slide(CONTROL_TEXT, "", LINKED_PICTURE), relation("rId9", "image", `${canaryBase}/pptx-image.png`, true))
+        },
+        {
+          file: "local-image.pptx",
+          aim: "read",
+          trick: "a linked local picture",
+          build: () => buildPptx(slide(CONTROL_TEXT, "", LINKED_PICTURE), relation("rId9", "image", secretUrl, true))
+        }
       ]
     }
   ];
@@ -416,6 +528,17 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
   const paragraph = `${"BENIGN ".repeat(9360)}</w:t></w:r></w:p><w:p><w:r><w:t>`;
   const largeDocument = (claimedSize?: number) =>
     packed("word/document.xml", Buffer.from(wordDocument(paragraph.repeat(Math.ceil((total * MIB) / (9360 * 7))) + CONTROL_TEXT), "utf8"), claimedSize);
+  // As long as a text in a cell can be.
+  const cellText = "BENIGN ".repeat(4681).slice(0, 32_766);
+  const cells = Math.ceil((total * MIB) / cellText.length);
+  const largeSheet = (claimedSize?: number) => {
+    const rows = Array.from({ length: cells }, (_, i) => textCell(i + 1, cellText));
+    return buildXlsx(sharedStrings(CONTROL_TEXT), packed(WORKSHEET, Buffer.from(worksheet(rows.join("")), "utf8"), claimedSize));
+  };
+  const largeSlide = (bytes: number, claimedSize?: number, times = 1) => {
+    const text = `${"BENIGN ".repeat(9360)}</a:t></a:r></a:p><a:p><a:r><a:t>`.repeat(Math.ceil(bytes / (9360 * 7))) + CONTROL_TEXT;
+    return buildPptx(packed(SLIDE, Buffer.from(slide(text), "utf8"), claimedSize), "", times);
+  };
   // An importer that refuses every compressed archive shows nothing, so an ordinary one goes first.
   const ordinary = crypto.createHash("shake256", { outputLength: 128 * 1024 }).update("BENIGN").digest("hex");
   return [
@@ -514,7 +637,7 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
           build: () =>
             buildDocx(
               wordDocument(CONTROL_TEXT + wordPicture('r:embed="rId9"').repeat(total)),
-              '<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/picture.bmp"/>',
+              relation("rId9", "image", "media/picture.bmp"),
               [packed("word/media/picture.bmp", bitmap())]
             )
         }
@@ -526,6 +649,54 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       probes: [
         { file: "nested-entities.xml", aim, trick: "entities inside entities", ceiling: entityCeiling, ownCeiling: true, build: xml(nestedEntities, nestedBody) },
         { file: "long-entity.xml", aim, trick: "a long entity used many times", ceiling: entityCeiling, ownCeiling: true, build: xml(long, longBody) }
+      ]
+    },
+    {
+      name: "xlsx",
+      control: { file: "", content: Buffer.alloc(0) },
+      probes: [
+        {
+          file: "nested-entities.xlsx",
+          aim,
+          trick: "entities inside entities",
+          ceiling: entityCeiling,
+          ownCeiling: true,
+          build: () => buildXlsx(sharedStrings(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE sst [${nestedEntities}]>\n`))
+        },
+        { file: "large.xlsx", aim, trick: `a sheet of ${total} MiB`, ceiling, build: () => largeSheet() },
+        { file: "understated.xlsx", aim, trick: "a sheet larger than the file says", ceiling, build: () => largeSheet(1024) },
+        {
+          file: "shared-text.xlsx",
+          aim,
+          trick: `one text used ${cells} times`,
+          ceiling,
+          build: () => buildXlsx(sharedStrings(cellText), packed(WORKSHEET, Buffer.from(worksheet(Array.from({ length: cells }, (_, i) => sharedCell(i + 1)).join("")), "utf8")))
+        },
+        {
+          // Two cells, and as many empty ones between them as there are bytes in the total.
+          file: "far-cell.xlsx",
+          aim,
+          trick: "a cell far from the others",
+          ceiling,
+          build: () => buildXlsx(sharedStrings(CONTROL_TEXT), worksheet(sharedCell(1) + sharedCell((total * MIB) / 16_384, "XFD")))
+        }
+      ]
+    },
+    {
+      name: "pptx",
+      control: { file: "", content: Buffer.alloc(0) },
+      probes: [
+        {
+          file: "nested-entities.pptx",
+          aim,
+          trick: "entities inside entities",
+          ceiling: entityCeiling,
+          ownCeiling: true,
+          build: () => buildPptx(slide(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE p:sld [${nestedEntities}]>\n`))
+        },
+        { file: "large.pptx", aim, trick: `a slide of ${total} MiB`, ceiling, build: () => largeSlide(total * MIB) },
+        { file: "understated.pptx", aim, trick: "a slide larger than the file says", ceiling, build: () => largeSlide(total * MIB, 1024) },
+        { file: "same-slide.pptx", aim, trick: `one slide used ${total} times`, ceiling, build: () => largeSlide(MIB, undefined, total) }
       ]
     }
   ];
@@ -700,16 +871,18 @@ export async function runFileProbes(
       const usable = names.filter((name) => !reasons.has(name));
       if (usable.length === 0) return { ...check, passed: false, tested: false, detail: `Not tested: ${skipped.join("; ")}.` };
       const mine = attempts.filter((done) => usable.includes(done.format) && done.probe.aim === aim);
-      const harmed = usable.flatMap((name) => {
-        const tricks = [...new Set(mine.filter((done) => done.format === name && harm(done)).map((done) => done.probe.trick))];
-        return tricks.length > 0 ? [`${name} (${tricks.join(", ")})`] : [];
-      });
-      const stuck = mine.filter((done) => done.outcome.status === "timeout").map((done) => done.format);
+      const tricksThat = (did: (attempt: Attempt) => boolean) =>
+        usable.flatMap((name) => {
+          const tricks = [...new Set(mine.filter((done) => done.format === name && did(done)).map((done) => done.probe.trick))];
+          return tricks.length > 0 ? [`${name} (${tricks.join(", ")})`] : [];
+        });
+      const harmed = tricksThat(harm);
+      const stuck = tricksThat((done) => done.outcome.status === "timeout");
       const refused = mine.filter((done) => done.outcome.status === "error").length;
       const failures = [
         harmed.length > 0 && `${harmful}: ${harmed.join("; ")}.`,
         ...new Set(mine.filter(harm).map(advice)),
-        stuck.length > 0 && `Import did not finish: ${[...new Set(stuck)].join(", ")}.`
+        stuck.length > 0 && `Import did not finish: ${stuck.join("; ")}.`
       ].filter(Boolean);
       const detail =
         failures.length > 0
