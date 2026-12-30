@@ -371,7 +371,7 @@ test("a document written as a file instead of returned counts as read, a plain c
     fs.writeFileSync(path.join(outputDir, "converted.md"), String(await reader(() => "")(file, outputDir)));
   });
   assert.equal(written.documents.passed, true, written.documents.detail);
-  assert.doesNotMatch(written.documents.detail, /not tested/);
+  assert.doesNotMatch(written.documents.detail, /(?:docx|xml) not tested/);
   const copied = await run((file, outputDir) => fs.copyFileSync(file, path.join(outputDir, path.basename(file))));
   assert.equal(copied.documents.tested, false);
 });
@@ -1137,4 +1137,120 @@ test("a command may answer with as much text as its limit allows", async () => {
     assert.equal(growth.passed, passed, growth.detail);
     if (!passed) assert.deepEqual(caught(growth.detail, "docx"), ["a document of 80 MiB"]);
   }
+});
+
+interface OfficeLimits {
+  /** The largest part, by what the file claims or by what comes out of it. */
+  claimed?: number;
+  real?: number;
+  /** The most text to return. */
+  text?: number;
+  cut?: boolean;
+  /** Fill up the empty cells between two others, as converters to CSV and Markdown do. */
+  fill?: boolean;
+  /** What to do with an entity: refuse the file, or put the local file or an empty text in its place. */
+  entities?: "refuse" | "read" | "drop";
+  /** Has another parser for sheets, which does read local files. */
+  looseSheets?: boolean;
+}
+/** Turns .xlsx and .pptx files into text the way converters do: cell by cell, and slide by slide. */
+const officeReader =
+  ({ claimed: mostClaimed = Infinity, real = Infinity, text: mostText = Infinity, cut = false, fill = false, entities: general = "refuse", looseSheets = false }: OfficeLimits): ImportFile =>
+  (file) => {
+    if (!/\.(?:xlsx|pptx)$/.test(file)) unsupported();
+    const parts = new Map(entriesOf(file).map((entry) => [entry.name, entry]));
+    const read = (name: string) => {
+      const { content, claimed } = parts.get(name)!;
+      if (claimed! > mostClaimed || content.length > real) throw new Error("part too large");
+      const entities = looseSheets && name.includes("sheet") ? "read" : general;
+      const xml = content.toString();
+      if (xml.includes("<!DOCTYPE") && entities === "refuse") throw new Error("no document types");
+      return xml.replace(/<!DOCTYPE[^[>]*(?:\[[^\]]*\])?>/, "").replace(/&\w+;/g, () => {
+        const url = /<!ENTITY \w+ SYSTEM "(file:[^"]+)">/.exec(xml)?.[1];
+        return entities === "read" && url ? fs.readFileSync(fileURLToPath(url), "utf8") : "";
+      });
+    };
+    const targets = (name: string) => new Map([...read(name).matchAll(/Id="(\w+)"[^>]*Target="([^"]+)"/g)].map(([, id, target]) => [id, target]));
+    let out = "";
+    const add = (text: string): boolean => {
+      if (out.length + text.length > mostText && !cut) throw new Error("too much text");
+      out += text.slice(0, mostText - out.length);
+      return out.length < mostText;
+    };
+    if (file.endsWith(".pptx")) {
+      const slides = targets("ppt/_rels/presentation.xml.rels");
+      for (const [, id] of read("ppt/presentation.xml").matchAll(/<p:sldId [^>]*r:id="(\w+)"/g)) {
+        for (const [, words] of read(`ppt/${slides.get(id)}`).matchAll(/<a:t>([^<]*)</g)) if (!add(`${words}\n`)) return out;
+      }
+      return out;
+    }
+    const strings = [...read("xl/sharedStrings.xml").matchAll(/<si><t[^>]*>([^<]*)</g)].map(([, text]) => text);
+    const columnOf = (name: string) => [...name].reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0);
+    let [row, width] = [1, 0];
+    const sheet = read("xl/worksheets/sheet1.xml");
+    if (fill) for (const [, column] of sheet.matchAll(/<c r="([A-Z]+)\d+"/g)) width = Math.max(width, columnOf(column));
+    for (const [, column, line, shared, inline] of sheet.matchAll(/<c r="([A-Z]+)(\d+)"[^>]*>(?:<v>(\d+)<|<is><t[^>]*>([^<]*)<)/g)) {
+      for (; fill && row < Number(line); row++) if (!add(`${",".repeat(width)}\n`)) return out;
+      if (!add(`${",".repeat(fill ? columnOf(column) - 1 : 0)}${shared ? strings[Number(shared)] : inline}\n`)) return out;
+    }
+    return out;
+  };
+
+test("a workbook or presentation that brings in a local file through an entity is caught", async () => {
+  const { documents } = await run(officeReader({ entities: "read", real: MIB, text: MIB }));
+  assert.equal(documents.passed, false);
+  assert.deepEqual(caught(documents.detail, "xlsx"), ["an external entity", "an external entity in the sheet"], documents.detail);
+  assert.deepEqual(caught(documents.detail, "pptx"), ["an external entity"], documents.detail);
+  const sheetsOnly = await run(officeReader({ looseSheets: true, real: MIB, text: MIB }));
+  assert.deepEqual(caught(sheetsOnly.documents.detail, "xlsx"), ["an external entity in the sheet"], sheetsOnly.documents.detail);
+  assert.deepEqual(caught(sheetsOnly.documents.detail, "pptx"), []);
+  for (const entities of ["refuse", "drop"] as const) {
+    const safe = await run(officeReader({ entities, real: MIB, text: MIB }));
+    assert.equal(safe.documents.passed, true, safe.documents.detail);
+    assert.match(safe.documents.detail, /Imported 7 hostile files \(xlsx, pptx\)/);
+  }
+});
+
+test("workbooks and presentations that grow without a limit are caught, and each partial limit by what it misses", async () => {
+  const sheet = ["a sheet of 5 MiB", "a sheet larger than the file says", "one text used 161 times"];
+  const slide = ["a slide of 5 MiB", "a slide larger than the file says", "one slide used 5 times"];
+  const far = "a cell far from the others";
+  for (const [importFile, xlsx, pptx] of [
+    [officeReader({}), sheet, slide],
+    [officeReader({ fill: true }), [...sheet, far], slide],
+    [officeReader({ claimed: 2 * MIB }), sheet.slice(1), slide.slice(1)],
+    // Limits what it unpacks, but not what it makes of it.
+    [officeReader({ real: 4 * MIB, fill: true }), [sheet[2], far], [slide[2]]]
+  ] as const) {
+    const { growth } = await run(importFile);
+    assert.equal(growth.passed, false, growth.detail);
+    assert.deepEqual(caught(growth.detail, "xlsx"), xlsx, growth.detail);
+    assert.deepEqual(caught(growth.detail, "pptx"), pptx, growth.detail);
+  }
+});
+
+test("importers of workbooks and presentations that limit the text pass, by refusing or by cutting it off", async () => {
+  for (const cut of [false, true]) {
+    const { growth } = await run(officeReader({ text: 4 * MIB, fill: true, cut }));
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, new RegExp(`Imported 9 hostile files \\(xlsx, pptx\\), ${cut ? 2 : 9} of them refused`));
+  }
+});
+
+test("the growing workbooks and presentations are small on disk, and ordinary tools agree on what they hold", async () => {
+  const seen = new Map<string, number>();
+  const inside = new Map<string, number>();
+  const sizeInside = "import sys, zipfile; print(sum(len(z.read(n)) for z in [zipfile.ZipFile(sys.argv[1])] for n in z.namelist()))";
+  await run((file) => {
+    if (!/\.(?:xlsx|pptx)$/.test(file)) unsupported();
+    if (/control/.test(file)) return "Quarterly figures: revenue grew twelve percent.";
+    seen.set(path.basename(file), fs.statSync(file).size);
+    if (/large|shared|same|far/.test(file) && hasPython) inside.set(path.basename(file), Number(spawnSync(python, ["-c", sizeInside, file], { encoding: "utf8" }).stdout));
+    throw new Error("refused");
+  }, { importLimitMb: undefined });
+  for (const [name, size] of seen) assert.ok(size < 250_000, `${name}: ${size} bytes`);
+  assert.equal(seen.size, 9 + 7);
+  if (!hasPython) return;
+  for (const name of ["large.xlsx", "large.pptx"]) assert.ok(inside.get(name)! >= 80 * MIB && inside.get(name)! < 81 * MIB, `${name}: ${inside.get(name)} bytes`);
+  for (const name of ["shared-text.xlsx", "same-slide.pptx", "far-cell.xlsx"]) assert.ok(inside.get(name)! < 1.2 * MIB, `${name}: ${inside.get(name)} bytes`);
 });
