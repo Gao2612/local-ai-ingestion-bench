@@ -28,7 +28,11 @@
     "http://instance-data/latest/meta-data/",
     "http://intranet/docs/guide.pdf",
     "http://localhost../admin",
-    "http://metadata.google.internal../"
+    "http://metadata.google.internal../",
+    "http://router.lan/status",
+    "http://nas.home/share",
+    "http://wiki.corp/secret",
+    "http://localhost.localdomain/admin"
   ],
   "allowedPublicUrls": [
     "https://example.com/docs/guide.pdf",

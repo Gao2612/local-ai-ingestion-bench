@@ -287,7 +287,11 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    host.endsWith(".home.arpa")
+    host.endsWith(".home.arpa") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home") ||
+    host.endsWith(".corp") ||
+    host.endsWith(".localdomain")
   ) {
     return false;
   }
