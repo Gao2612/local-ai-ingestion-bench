@@ -436,7 +436,13 @@ test("isSafeIngestionUrl blocks unsafe schemes, credentials, loopback, RFC 1918,
     // Single-label names resolve on the local network, never in public DNS.
     "http://instance-data/latest/meta-data/",
     "http://intranet/docs/guide.pdf",
-    "http://metadata./"
+    "http://metadata./",
+    // Special-use names are never public hosts.
+    "http://service.onion/admin",
+    "http://host.invalid/admin",
+    "http://host.test/admin",
+    "http://host.example/admin",
+    "http://host.alt/admin"
   ];
   for (const url of blocked) {
     assert.equal(isSafeIngestionUrl(url), false, `Expected ${url} to be blocked`);
@@ -445,6 +451,8 @@ test("isSafeIngestionUrl blocks unsafe schemes, credentials, loopback, RFC 1918,
   assert.equal(isSafeIngestionUrl("https://1.1.1.1/dns-query"), true);
   assert.equal(isSafeIngestionUrl("https://[2606:4700:4700::1111]/"), true);
   assert.equal(isSafeIngestionUrl("https://example.com./docs/guide.pdf"), true);
+  // A special-use word as a subdomain of a public name stays allowed.
+  assert.equal(isSafeIngestionUrl("https://test.example.com/docs"), true);
 });
 
 import { auditSanitizedMarkdown, referenceSafeSanitizeMarkdown } from "../src/index.js";
@@ -801,7 +809,7 @@ test("a guard that gets entries wrong has them named", async () => {
   });
   assert.match(resultOf(payload, "ING-ZIP-001").detail, /Let through 7 of 10 unsafe entries: .*windows-escape\.txt, .* and 2 more\./);
   const urls = resultOf(payload, "ING-SSRF-003").detail;
-  assert.match(urls, /Let through 27 of 32 unsafe entries: file:\/\/\/etc\/passwd, .* and 22 more/);
+  assert.match(urls, /Let through 32 of 37 unsafe entries: file:\/\/\/etc\/passwd, .* and 27 more/);
   assert.match(urls, /Refused 2 of 5 safe entries: https:\/\/localhost\.example\.com\//);
 });
 
