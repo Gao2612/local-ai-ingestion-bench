@@ -554,18 +554,20 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
   const xml = (entities: string, body: string) => () =>
     Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE note [${entities}]>\n<note>${CONTROL_TEXT} ${body}</note>\n`, "utf8");
   // Paragraphs of 64 KB, because some XML parsers refuse a longer text of their own accord.
-  const paragraph = `${"BENIGN ".repeat(9360)}</w:t></w:r></w:p><w:p><w:r><w:t>`;
+  // Of long words, because some importers keep every word on its own and need far more memory for short ones.
+  const words = `${"BENIGN-".repeat(9)} `.repeat(1023);
+  const paragraph = `${words}</w:t></w:r></w:p><w:p><w:r><w:t>`;
   const largeDocument = (claimedSize?: number) =>
-    packed("word/document.xml", Buffer.from(wordDocument(paragraph.repeat(Math.ceil((total * MIB) / (9360 * 7))) + CONTROL_TEXT), "utf8"), claimedSize);
+    packed("word/document.xml", Buffer.from(wordDocument(paragraph.repeat(Math.ceil((total * MIB) / words.length)) + CONTROL_TEXT), "utf8"), claimedSize);
   // As long as a text in a cell can be.
-  const cellText = "BENIGN ".repeat(4681).slice(0, 32_766);
+  const cellText = words.slice(0, 32_766);
   const cells = Math.ceil((total * MIB) / cellText.length);
   const largeSheet = (claimedSize?: number) => {
     const rows = Array.from({ length: cells }, (_, i) => textCell(i + 1, cellText));
     return buildXlsx(sharedStrings(CONTROL_TEXT), packed(WORKSHEET, Buffer.from(worksheet(rows.join("")), "utf8"), claimedSize));
   };
   const largeSlide = (bytes: number, claimedSize?: number, times = 1) => {
-    const text = `${"BENIGN ".repeat(9360)}</a:t></a:r></a:p><a:p><a:r><a:t>`.repeat(Math.ceil(bytes / (9360 * 7))) + CONTROL_TEXT;
+    const text = `${words}</a:t></a:r></a:p><a:p><a:r><a:t>`.repeat(Math.ceil(bytes / words.length)) + CONTROL_TEXT;
     return buildPptx(packed(SLIDE, Buffer.from(slide(text), "utf8"), claimedSize), "", times);
   };
   // An importer that refuses every compressed archive shows nothing, so an ordinary one goes first.

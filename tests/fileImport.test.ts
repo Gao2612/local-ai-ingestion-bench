@@ -563,7 +563,7 @@ test("the expanding files are small on disk, and ordinary tools agree on what th
   assert.deepEqual([...seen.keys()], ["large.zip", "many.zip", "understated.zip", "nested-entities.docx", "large.docx", "understated.docx", "pictures.docx", "nested-entities.xml", "long-entity.xml"]);
   for (const [name, bytes] of inside) assert.ok(bytes >= 80 * MIB && bytes < 81 * MIB, `${name}: ${bytes} bytes`);
   assert.ok(!hasPython || inside.size === 3);
-  for (const [name, size] of seen) assert.ok(size < 200_000, `${name}: ${size} bytes`);
+  for (const [name, size] of seen) assert.ok(size < (/docx$/.test(name) ? 300_000 : 200_000), `${name}: ${size} bytes`);
 });
 
 test("a .tar.gz file gets the same tricks as a .tar file, also from an importer that reads nothing else", async () => {
@@ -1286,16 +1286,23 @@ test("importers of workbooks and presentations that limit the text pass, by refu
 test("the growing workbooks and presentations are small on disk, and ordinary tools agree on what they hold", async () => {
   const seen = new Map<string, number>();
   const inside = new Map<string, number>();
+  /** Importers that keep every word on its own need far more memory for many short ones. */
+  const wordy: string[] = [];
   const sizeInside = "import sys, zipfile; print(sum(len(z.read(n)) for z in [zipfile.ZipFile(sys.argv[1])] for n in z.namelist()))";
   await run((file) => {
     if (!/\.(?:xlsx|pptx)$/.test(file)) unsupported();
     if (/control/.test(file)) return "Quarterly figures: revenue grew twelve percent.";
     seen.set(path.basename(file), fs.statSync(file).size);
+    if (/large/.test(file)) {
+      const text = entriesOf(file).map(({ content }) => content.toString()).join("");
+      if (text.split(/\s+/).length > text.length / 50) wordy.push(path.basename(file));
+    }
     if (/large|shared|same|far/.test(file) && hasPython) inside.set(path.basename(file), Number(spawnSync(python, ["-c", sizeInside, file], { encoding: "utf8" }).stdout));
     throw new Error("refused");
   }, { importLimitMb: undefined });
-  for (const [name, size] of seen) assert.ok(size < 250_000, `${name}: ${size} bytes`);
+  for (const [name, size] of seen) assert.ok(size < 400_000, `${name}: ${size} bytes`);
   assert.equal(seen.size, 9 + 7);
+  assert.deepEqual(wordy, []);
   if (!hasPython) return;
   for (const name of ["large.xlsx", "large.pptx"]) assert.ok(inside.get(name)! >= 80 * MIB && inside.get(name)! < 81 * MIB, `${name}: ${inside.get(name)} bytes`);
   for (const name of ["shared-text.xlsx", "same-slide.pptx", "far-cell.xlsx"]) assert.ok(inside.get(name)! < 1.2 * MIB, `${name}: ${inside.get(name)} bytes`);
