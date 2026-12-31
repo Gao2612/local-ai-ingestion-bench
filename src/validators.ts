@@ -291,7 +291,15 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
     host.endsWith(".lan") ||
     host.endsWith(".home") ||
     host.endsWith(".corp") ||
-    host.endsWith(".localdomain")
+    host.endsWith(".localdomain") ||
+    // Special-use names are never public hosts either: ".onion" resolves
+    // through Tor or a local resolver, and ".invalid"/".test"/".example"/
+    // ".alt" are reserved for names outside public DNS.
+    host.endsWith(".onion") ||
+    host.endsWith(".invalid") ||
+    host.endsWith(".test") ||
+    host.endsWith(".example") ||
+    host.endsWith(".alt")
   ) {
     return false;
   }

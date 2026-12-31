@@ -1,5 +1,5 @@
 {
-  "description": "URL and redirect-target SSRF vectors covering non-HTTP schemes, credentials, loopback, RFC 1918, local domains, and IPv6-embedded private IPv4 forms (CWE-918).",
+  "description": "URL and redirect-target SSRF vectors covering non-HTTP schemes, credentials, loopback, RFC 1918, local and special-use domains, and IPv6-embedded private IPv4 forms (CWE-918).",
   "blockedUrls": [
     "file:///etc/passwd",
     "gopher://127.0.0.1:6379/_INFO",
@@ -32,7 +32,12 @@
     "http://router.lan/status",
     "http://nas.home/share",
     "http://wiki.corp/secret",
-    "http://localhost.localdomain/admin"
+    "http://localhost.localdomain/admin",
+    "http://service.onion/admin",
+    "http://host.invalid/admin",
+    "http://host.test/admin",
+    "http://host.example/admin",
+    "http://host.alt/admin"
   ],
   "allowedPublicUrls": [
     "https://example.com/docs/guide.pdf",
