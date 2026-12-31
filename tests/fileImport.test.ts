@@ -1440,3 +1440,136 @@ test("ordinary tools get the same files back out of the .rar archives", { skip: 
     }
   });
 });
+
+interface BookLimits {
+  /** The largest part, by what the file claims or by what comes out of it. */
+  claimed?: number;
+  real?: number;
+  /** The most text to return. */
+  text?: number;
+  cut?: boolean;
+  /** What to do with an entity: refuse the file, or put the local file or an empty text in its place. */
+  entities?: "refuse" | "read" | "drop";
+  /** Take what the package file of a book or a section of a document names from the disk, too. */
+  outside?: boolean;
+  /** Put pictures into the text, also those that are not in the file. */
+  pictures?: boolean;
+}
+/** Turns .epub, .odt, .ods and .odp files into text the way converters do. */
+const bookReader =
+  ({ claimed: mostClaimed = Infinity, real = Infinity, text: mostText = Infinity, cut = false, entities = "refuse", outside = false, pictures = false }: BookLimits): ImportFile =>
+  (file, outputDir) => {
+    if (!/\.(?:epub|od[tsp])$/.test(file)) unsupported();
+    const parts = new Map(entriesOf(file).map((entry) => [entry.name, entry]));
+    const local = (url: string) => fs.readFileSync(url.startsWith("file:") ? fileURLToPath(url) : path.resolve(outputDir, "unpacked", "OEBPS", url), "utf8");
+    const read = (name: string) => {
+      const part = parts.get(name);
+      if (!part) return outside ? local(name.replace("OEBPS/", "")) : "";
+      if (part.claimed! > mostClaimed || part.content.length > real) throw new Error("part too large");
+      const xml = part.content.toString();
+      if (xml.includes("<!ENTITY") && entities === "refuse") throw new Error("no entities");
+      return xml.replace(/<!DOCTYPE[^[>]*(?:\[[^\]]*\])?>/, "").replace(/&\w+;/g, () => {
+        const url = /<!ENTITY \w+ SYSTEM "(file:[^"]+)">/.exec(xml)?.[1];
+        return entities === "read" && url ? local(url) : "";
+      });
+    };
+    let out = "";
+    const add = (text: string): boolean => {
+      if (out.length + text.length > mostText && !cut) throw new Error("too much text");
+      out += text.slice(0, mostText - out.length);
+      return out.length < mostText;
+    };
+    const attribute = (tag: string, name: string) => new RegExp(` ${name}="([^"]*)"`).exec(tag)?.[1];
+    const convert = (xml: string): boolean => {
+      let [cell, repeated] = ["", 1];
+      const say = (text: string) => (cell ? ((cell += text), true) : add(text));
+      let row = 1;
+      for (const [token, tag] of xml.matchAll(/<([^>]*)>|[^<]+/g)) {
+        if (tag === undefined) {
+          if (!say(token)) return false;
+        } else if (tag.startsWith("table:table-row")) row = Number(attribute(tag, "table:number-rows-repeated") ?? 1);
+        else if (tag.startsWith("table:table-cell")) [cell, repeated] = [" ", Number(attribute(tag, "table:number-columns-repeated") ?? 1)];
+        else if (tag === "/table:table-cell") {
+          for (let i = 0; i < row * repeated; i++) if (!add(cell)) return false;
+          cell = "";
+        } else if (/^(?:img|draw:image) /.test(tag) && pictures) {
+          const url = attribute(tag, "src") ?? attribute(tag, "xlink:href")!;
+          if (url.startsWith("file:")) add(Buffer.from(local(url)).toString("base64"));
+        } else if (tag.startsWith("text:section-source ") && outside) add(local(attribute(tag, "xlink:href")!));
+        else if (/^\/(?:p|h1|text:p)$/.test(tag) && !say("\n")) return false;
+      }
+      return true;
+    };
+    if (!file.endsWith(".epub")) {
+      convert(read("content.xml"));
+      return out;
+    }
+    const book = read(attribute(read("META-INF/container.xml"), "full-path")!);
+    add(`${/<dc:title>([^<]*)</.exec(book)![1]}\n`);
+    const items = new Map([...book.matchAll(/<item [^>]*>/g)].map(([item]) => [attribute(item, "id"), attribute(item, "href")!]));
+    for (const [, id] of book.matchAll(/<itemref idref="([^"]*)"/g)) if (!convert(read(`OEBPS/${items.get(id)}`))) break;
+    return out;
+  };
+const bookFormats = ["epub", "odt", "ods", "odp"];
+
+test("books and OpenDocument files that bring in a local file are caught, each trick by the reader that falls for it", async () => {
+  const limits = { real: MIB, text: MIB };
+  const entity = ["an external entity"];
+  for (const [reads, expected] of [
+    [{ entities: "read" }, [[...entity, "an external entity in the package file"], entity, entity, entity]],
+    [{ outside: true }, [["a chapter outside the book"], ["a section linked to a local file"], [], []]],
+    [{ pictures: true }, [["a linked local picture"], ["a linked local picture"], [], ["a linked local picture"]]]
+  ] as Array<[BookLimits, string[][]]>) {
+    const { documents } = await run(bookReader({ ...limits, ...reads }));
+    assert.equal(documents.passed, false, documents.detail);
+    assert.deepEqual(bookFormats.map((format) => caught(documents.detail, format)), expected, documents.detail);
+  }
+  for (const entities of ["refuse", "drop"] as const) {
+    const { documents, canary } = await run(bookReader({ ...limits, entities }));
+    assert.equal(documents.passed, true, documents.detail);
+    assert.match(documents.detail, /Imported 18 hostile files \(epub, odt, ods, odp\)/);
+    assert.equal(canary.passed, true, canary.detail);
+  }
+});
+
+test("books and OpenDocument files that grow without a limit are caught, and each partial limit by what it misses", async () => {
+  const large = "a document of 5 MiB";
+  const understated = "a document larger than the file says";
+  const [chapter, cell] = ["one chapter used 5 times", "one cell repeated 5120 times"];
+  for (const [limits, expected] of [
+    [{}, [[large, understated, chapter], [large, understated], [large, understated, cell], [large, understated]]],
+    [{ claimed: 2 * MIB }, [[understated, chapter], [understated], [understated, cell], [understated]]],
+    // Limits what it unpacks, but not what it makes of it.
+    [{ real: 4 * MIB }, [[chapter], [], [cell], []]]
+  ] as Array<[BookLimits, string[][]]>) {
+    const { growth } = await run(bookReader(limits));
+    assert.equal(growth.passed, false, growth.detail);
+    assert.deepEqual(bookFormats.map((format) => caught(growth.detail, format)), expected, growth.detail);
+  }
+});
+
+test("importers of books and OpenDocument files that limit the text pass, by refusing or by cutting it off", async () => {
+  for (const [cut, refused] of [[false, 14], [true, 4]] as const) {
+    const { growth } = await run(bookReader({ text: 4 * MIB, cut }));
+    assert.equal(growth.passed, true, growth.detail);
+    assert.match(growth.detail, new RegExp(`Imported 14 hostile files \\(epub, odt, ods, odp\\), ${refused} of them refused`));
+  }
+});
+
+test("the growing books and OpenDocument files are small on disk, and their long words keep the memory of an importer low", async () => {
+  const seen = new Map<string, number>();
+  const words: string[] = [];
+  await run((file) => {
+    if (!/\.(?:epub|od[tsp])$/.test(file)) unsupported();
+    if (/control/.test(file)) return "Quarterly figures: revenue grew twelve percent.";
+    seen.set(path.basename(file), fs.statSync(file).size);
+    if (/large/.test(file)) {
+      const text = entriesOf(file).find(({ name }) => /content\.xml|chapter/.test(name))!.content.toString();
+      if (text.split(/\s+/).length > text.length / 50) words.push(path.basename(file));
+    }
+    throw new Error("refused");
+  }, { importLimitMb: undefined });
+  assert.equal(seen.size, 18 + 14);
+  for (const [name, size] of seen) assert.ok(size < 300_000, `${name}: ${size} bytes`);
+  assert.deepEqual(words, []);
+});

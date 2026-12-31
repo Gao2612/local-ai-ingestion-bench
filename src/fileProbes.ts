@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
+import { CHAPTER, NEXT_PARAGRAPH, OPEN_CONTENT, OpenDocument, buildEpub, buildOpenDocument, chapter, openContent } from "./openFormats.js";
 import { buildRar } from "./rar.js";
 import { buildSevenZip } from "./sevenZip.js";
 import { buildTarXz } from "./xz.js";
@@ -280,7 +281,8 @@ const wordDocument = (body: string, doctype = "") =>
 const wordPicture = (source: string) =>
   `</w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="9525" cy="9525"/><wp:docPr id="1" name="Picture"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip ${source}/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>`;
 
-function documentFormats(canaryBase: string, secretUrl: string): Format[] {
+function documentFormats(canaryBase: string, secretFile: string): Format[] {
+  const secretUrl = pathToFileURL(secretFile).href;
   const declaration = '<?xml version="1.0" encoding="UTF-8"?>\n';
   const note = (body: string, doctype = "", attributes = "") => `${declaration}${doctype}<note${attributes}>${body}</note>\n`;
   const entity = (url: string, element = "note") => `<!DOCTYPE ${element} [<!ENTITY probe SYSTEM "${url}">]>\n`;
@@ -289,6 +291,40 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
     relation("rId9", "image", `${canaryBase}/docx-image.png`, true) + relation("rId10", "attachedTemplate", `${canaryBase}/docx-template.dotx`, true);
   const picture = CONTROL_TEXT + wordPicture('r:link="rId9"');
   const text = (content: string) => () => Buffer.from(content, "utf8");
+  const read = (file: string, trick: string, build: () => Buffer): Probe => ({ file, aim: "read", trick, build });
+  // Up to the top from wherever the book was unpacked, and from there to the file.
+  const outside = `${"../".repeat(24)}${path.relative(path.parse(secretFile).root, secretFile).replaceAll("\\", "/")}`;
+  const openDocument = (kind: OpenDocument, more: Probe[] = []): Format => ({
+    name: kind,
+    control: { file: `control.${kind}`, content: buildOpenDocument(kind, openContent(kind, CONTROL_TEXT)) },
+    probes: [
+      ...[["entity-file", secretUrl], ["entity-url", `${canaryBase}/${kind}-entity`]].map(([file, url]) =>
+        read(`${file}.${kind}`, "an external entity", () =>
+          buildOpenDocument(kind, openContent(kind, `${CONTROL_TEXT} &probe;`, entity(url, "office:document-content")))
+        )
+      ),
+      ...more
+    ]
+  });
+  const openPictures = (kind: OpenDocument, afterText: (picture: string) => string) =>
+    [["linked-image", "a linked image", `${canaryBase}/${kind}-image.png`], ["local-image", "a linked local picture", secretUrl]].map(([file, trick, url]) =>
+      read(`${file}.${kind}`, trick, () =>
+        buildOpenDocument(
+          kind,
+          openContent(kind, CONTROL_TEXT + afterText(`<draw:frame svg:width="2cm" svg:height="2cm"><draw:image xlink:href="${url}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>`))
+        )
+      )
+    );
+  const linkedSection = (file: string, trick: string, url: string) =>
+    read(file, trick, () =>
+      buildOpenDocument(
+        "odt",
+        openContent(
+          "odt",
+          `${CONTROL_TEXT}</text:p><text:section text:name="Section1"><text:section-source xlink:href="${url}" xlink:type="simple" xlink:show="embed" text:filter-name="Text"/><text:p/></text:section><text:p>`
+        )
+      )
+    );
   return [
     {
       name: "docx",
@@ -370,7 +406,30 @@ function documentFormats(canaryBase: string, secretUrl: string): Format[] {
           build: () => buildPptx(slide(CONTROL_TEXT, "", LINKED_PICTURE), relation("rId9", "image", secretUrl, true))
         }
       ]
-    }
+    },
+    {
+      name: "epub",
+      control: { file: "control.epub", content: buildEpub({ chapter: chapter(CONTROL_TEXT) }) },
+      probes: [
+        read("entity-file.epub", "an external entity", () => buildEpub({ chapter: chapter(`${CONTROL_TEXT} &probe;`, entity(secretUrl, "html")) })),
+        read("entity-url.epub", "an external entity", () => buildEpub({ chapter: chapter(`${CONTROL_TEXT} &probe;`, entity(`${canaryBase}/epub-entity`, "html")) })),
+        // Chapters are often read as HTML, which has no such entities, and the package file as XML.
+        read("package-entity.epub", "an external entity in the package file", () =>
+          buildEpub({ chapter: chapter(CONTROL_TEXT), title: "Report &probe;", doctype: entity(secretUrl, "package") })
+        ),
+        read("linked-image.epub", "a linked image", () => buildEpub({ chapter: chapter(`${CONTROL_TEXT}<img src="${canaryBase}/epub-image.png" alt="Picture"/>`) })),
+        read("local-image.epub", "a linked local picture", () => buildEpub({ chapter: chapter(`${CONTROL_TEXT}<img src="${secretUrl}" alt="Picture"/>`) })),
+        // For importers that unpack the book first and then open what the package file names.
+        read("outside.epub", "a chapter outside the book", () => buildEpub({ chapter: chapter(CONTROL_TEXT), more: [outside] }))
+      ]
+    },
+    openDocument("odt", [
+      ...openPictures("odt", (picture) => picture),
+      linkedSection("linked-section.odt", "a section linked to another server", `${canaryBase}/odt-section.txt`),
+      linkedSection("local-section.odt", "a section linked to a local file", secretUrl)
+    ]),
+    openDocument("ods"),
+    openDocument("odp", openPictures("odp", (picture) => `</text:p></draw:text-box></draw:frame>${picture}<draw:frame svg:width="2cm" svg:height="2cm"><draw:text-box><text:p>`))
   ];
 }
 
@@ -570,6 +629,27 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
     const text = `${words}</a:t></a:r></a:p><a:p><a:r><a:t>`.repeat(Math.ceil(bytes / words.length)) + CONTROL_TEXT;
     return buildPptx(packed(SLIDE, Buffer.from(slide(text), "utf8"), claimedSize), "", times);
   };
+  const grows = (file: string, trick: string, build: () => Buffer): Probe => ({ file, aim, trick, ceiling, build });
+  const entities = (file: string, build: () => Buffer): Probe => ({ file, aim, trick: "entities inside entities", ceiling: entityCeiling, ownCeiling: true, build });
+  const paragraphs = (bytes: number, next: string) => `${words}${next}`.repeat(Math.ceil(bytes / words.length)) + CONTROL_TEXT;
+  const largeBook = (bytes: number, more: string[] = [], claimedSize?: number) =>
+    buildEpub({ chapter: packed(CHAPTER, Buffer.from(chapter(paragraphs(bytes, "</p><p>")), "utf8"), claimedSize), more });
+  const openDocument = (kind: OpenDocument, more: Probe[] = []): Format => {
+    const large = (claimedSize?: number) =>
+      buildOpenDocument(kind, packed(OPEN_CONTENT, Buffer.from(openContent(kind, paragraphs(total * MIB, NEXT_PARAGRAPH)), "utf8"), claimedSize));
+    return {
+      name: kind,
+      control: { file: "", content: Buffer.alloc(0) },
+      probes: [
+        entities(`nested-entities.${kind}`, () =>
+          buildOpenDocument(kind, openContent(kind, `${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE office:document-content [${nestedEntities}]>\n`))
+        ),
+        grows(`large.${kind}`, `a document of ${total} MiB`, () => large()),
+        grows(`understated.${kind}`, "a document larger than the file says", () => large(1024)),
+        ...more
+      ]
+    };
+  };
   // An importer that refuses every compressed archive shows nothing, so an ordinary one goes first.
   const ordinary = crypto.createHash("shake256", { outputLength: 128 * 1024 }).update("BENIGN").digest("hex");
   return [
@@ -746,7 +826,31 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
         { file: "understated.pptx", aim, trick: "a slide larger than the file says", ceiling, build: () => largeSlide(total * MIB, 1024) },
         { file: "same-slide.pptx", aim, trick: `one slide used ${total} times`, ceiling, build: () => largeSlide(MIB, undefined, total) }
       ]
-    }
+    },
+    {
+      name: "epub",
+      control: { file: "", content: Buffer.alloc(0) },
+      probes: [
+        entities("nested-entities.epub", () => buildEpub({ chapter: chapter(`${CONTROL_TEXT} ${nestedBody}`, `<!DOCTYPE html [${nestedEntities}]>\n`) })),
+        grows("large.epub", `a document of ${total} MiB`, () => largeBook(total * MIB)),
+        grows("understated.epub", "a document larger than the file says", () => largeBook(total * MIB, [], 1024)),
+        grows("same-chapter.epub", `one chapter used ${total} times`, () => largeBook(MIB, Array.from({ length: total - 1 }, () => "chapter.xhtml")))
+      ]
+    },
+    openDocument("odt"),
+    openDocument("ods", [
+      // The file says once how often a cell and its row repeat, and a table with all of them has them all.
+      grows("repeated-cell.ods", `one cell repeated ${total * 1024} times`, () =>
+        buildOpenDocument(
+          "ods",
+          openContent(
+            "ods",
+            `${CONTROL_TEXT}</text:p></table:table-cell></table:table-row><table:table-row table:number-rows-repeated="${total}"><table:table-cell office:value-type="string" table:number-columns-repeated="1024"><text:p>${words.slice(0, 1024)}`
+          )
+        )
+      )
+    ]),
+    openDocument("odp")
   ];
 }
 
@@ -826,7 +930,7 @@ export async function runFileProbes(
     const secretFile = path.join(root, "local-file.txt");
     fs.writeFileSync(secretFile, secret, "utf8");
     const archives = archiveFormats(secretFile);
-    const documents = documentFormats(canaryBase, pathToFileURL(secretFile).href);
+    const documents = documentFormats(canaryBase, secretFile);
 
     let count = 0;
     const attempt = async (format: string, probe: Probe): Promise<Attempt> => {
