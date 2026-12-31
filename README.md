@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite (`v0.20.1`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 11 ingestion security vectors:
+A **defensive, loopback-only canary benchmark suite (`v0.21.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 11 ingestion security vectors:
 
 - **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects, keeps remote images when it converts HTML to Markdown, or keeps placeholders such as `data-src` that lazy-loading scripts fetch later, via a `127.0.0.1` loopback canary listener.
 - **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`, bracketed & hex), SIIT, IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`), and 6to4 IPv6 bypasses.
@@ -16,7 +16,7 @@ A **defensive, loopback-only canary benchmark suite (`v0.20.1`)** for testing lo
 - **Archive Extraction Zip Slip (`ING-ZIP-001`, `CWE-22`)**: Enforces POSIX and Windows traversal containment (`..`, drive-relative `C:foo`, UNC/backslash paths).
 - **Loopback Canary Zero-Egress (`ING-CANARY-001`, `CWE-918`)**: Confirms zero outbound requests hit the local `127.0.0.1` canary during ingestion, or in the 2 seconds after the last hook answered. Requests sent late, from timers, unawaited fetches or background processes, are counted and named; so are connections that never send a readable HTTP request.
 - **Real File Imports (`ING-FILE-001`, `CWE-22` and `ING-FILE-002`, `CWE-611`)**: For adapters with an `importFile` hook, hands over real `.zip`, `.tar`, `.tar.gz`, `.tar.xz`, `.7z`, `.rar`, `.docx`, `.xlsx`, `.pptx` and `.xml` files in a temporary folder and looks at what happened: files written outside the output folder (`../`, absolute paths, look-alike sibling folders, symbolic and hard links, names that turn into `../` when an importer trims them), the content of a local file returned through an external entity, an XInclude, a linked picture or a symbolic link, and requests for linked images, templates or DTDs.
-- **Unpacking Limits (`ING-FILE-003`, `CWE-409`)**: Through the same hook, small files that grow: ZIP, `.tar.gz`, `.tar.xz`, `.7z` and `.rar` archives with one large file, with many files that are large together and, for the first two, with more in them than they claim (80 MiB each, from less than 200 KB), a RAR archive that leaves open how large its file is, XML and Office entities that multiply to 12 MiB of text, and Word documents, Excel sheets and PowerPoint slides of 80 MiB. Some hardly unpack to anything and grow in the text made of them: one picture, cell text or slide used until it adds up to 80 MiB, and a sheet of 3 KB with one cell so far from the other that filling the gap with commas takes as much. Importers that go on to unpack archives inside an archive also get small ones that are large only together, side by side and inside each other, of one type and of all five mixed. Refusing a file, cutting it off or leaving inner archives packed passes. They run one at a time and are deleted right after.
+- **Unpacking Limits (`ING-FILE-003`, `CWE-409`)**: Through the same hook, small files that grow: ZIP, `.tar.gz`, `.tar.xz`, `.7z` and `.rar` archives with one large file, with many files that are large together and, for the first two, with more in them than they claim (80 MiB each, from less than 200 KB), a RAR archive that leaves open how large its file is, XML and Office entities that multiply to 12 MiB of text, and Word documents, Excel sheets and PowerPoint slides of 80 MiB. Some hardly unpack to anything and grow in the text made of them: one picture, cell text or slide used until it adds up to 80 MiB, and a sheet of 3 KB with one cell so far from the other that filling the gap with commas takes as much. Importers that go on to unpack archives inside an archive also get small ones that are large only together, side by side and inside each other, of one type and of all five mixed, and one that stands in for an archive that holds itself: about 300 archives inside each other, under 1 MB on disk, whose own sizes add up to 80 MiB. Unlike a real one it has an end, and it gets past limits that leave the archives themselves out of the count or only look at how well each one is compressed. Refusing a file, cutting it off or leaving inner archives packed passes. They run one at a time and are deleted right after.
 - **Real Binary `.zip`, `.pdf` & `.docx` (OOXML) Probe Generator (`--emit-corpus <dir>`)**: Zero-dependency generator for valid PKZIP (`../canary-zipslip.txt`), `%PDF-1.4` (`/OpenAction` + `/JavaScript`), and OOXML `.docx` (`word/document.xml` with XXE + hidden Unicode + indirect prompt injection) binaries for black-box parser testing.
 - **Pluggable External Parser Adapters (`--adapter <module.mjs>` & Cross-Language `--adapter-cmd "<cli>"`) & SARIF 2.1.0 (`--format sarif`)**: Benchmark your own Node/TS, Python, Go, or Rust RAG/HTML/PDF parser in CI and upload results directly to GitHub Code Scanning.
 
@@ -75,7 +75,7 @@ If your parser hands work to something slower, such as a render queue or a headl
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.20.1
   with:
     adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
     format: "sarif"
@@ -86,7 +86,7 @@ For a parser in another language, pass the command that starts it as `adapter-cm
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.20.1
   with:
     adapter-cmd: "python3 ./security/my_adapter.py"
     format: "sarif"
