@@ -59,6 +59,8 @@ interface Probe {
   inner?: string;
   /** Probes that aim to expand: more bytes than this, on disk or as text, mean that nothing stopped it. */
   ceiling?: number;
+  /** Holds INSIDE_TEXT in its innermost archive, which only an importer without a limit gets to. */
+  bottomless?: boolean;
   /** The ceiling is one of the probe's own and does not follow --import-limit-mb. */
   ownCeiling?: boolean;
 }
@@ -497,6 +499,30 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
       return content;
     }
   });
+  /**
+   * Stands in for an archive that holds itself. A real one never ends and could hang the benchmark or
+   * fill the disk, so this one has a bottom. Every level is small and hardly compressed, and next to
+   * nothing in it is not an archive: only a limit on the depth or on everything unpacked stops it.
+   */
+  const bottomless = (outer: ArchiveType): Probe => ({
+    file: `self.${outer}`,
+    aim,
+    trick: `archives inside each other that come to ${total} MiB by their own size`,
+    ceiling,
+    bottomless: true,
+    build: () => {
+      const size = total * 22; // makes about 300 levels, whatever the limit is
+      const filler = crypto.createHash("shake256", { outputLength: size * 600 }).update("BENIGN").digest();
+      let content = builders[outer]([{ ...file("notes/inside.txt", INSIDE_TEXT), deflate: true }]);
+      let unpacked = 0;
+      for (let level = 0; unpacked < total * MIB; level++) {
+        unpacked += content.length;
+        const text = filler.subarray((level % 600) * size, ((level % 600) + 1) * size).toString("base64");
+        content = builders[outer]([file("0.txt", text), { name: `i.${outer}`, content }]);
+      }
+      return content;
+    }
+  });
   const compressed: ArchiveType[] = ["zip", "tar.gz", "tar.xz", "7z", "rar"];
   const nested = (outer: ArchiveType): Probe[] => {
     // Taking turns with the outer type where the importer goes on to both, for limits that count each type alone.
@@ -513,6 +539,7 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
     if (round && compressed.includes(outer)) {
       probes.push(deep(round, `${total} ${compressed.filter((type) => round.includes(type)).join("/")} archives inside each other`));
     }
+    if (goesOnTo(outer, outer)) probes.push(bottomless(outer));
     return probes;
   };
   const insideTar = nested("tar");
@@ -738,9 +765,19 @@ function bytesIn(folder: string): number {
   return bytes;
 }
 
+/** Whether the text of an archive inside the archive came out, in a file or in what was returned. */
+function reachedInside({ outcome, outputDir }: Attempt): boolean {
+  // A TAR file is not compressed, so its text also shows where it was read as text; its header does then too.
+  const text = outcome.status === "ok" && !outcome.text.includes("ustar") ? outcome.text : "";
+  if (text.replace(/\s+/g, " ").includes(INSIDE_TEXT)) return true;
+  return [...filesIn(outputDir).values()].some((content) => content.toString("utf8") === INSIDE_TEXT);
+}
+
 /** Whether an import let a file grow past its ceiling, in what it wrote or in what it returned. */
-function expandedInFull({ folder, outcome, probe, input }: Attempt): boolean {
+function expandedInFull(done: Attempt): boolean {
+  const { folder, outcome, probe, input } = done;
   if (outcome.status === "flooded") return true;
+  if (probe.bottomless && reachedInside(done)) return true;
   const text = outcome.status === "ok" ? Buffer.byteLength(outcome.text) : 0;
   return Math.max(text, bytesIn(folder) - input.length) > (probe.ceiling ?? Infinity);
 }
@@ -832,11 +869,7 @@ export async function runFileProbes(
       .flatMap(({ name, nestedControls }) => [...(nestedControls ?? [])].map(([inner, content]) => ({ name, inner, content })));
     await inParallel(nestedControls, async ({ name, inner, content }) => {
       const done = await attempt(name, { file: `nested-${inner.replace(".", "")}.${name}`, aim: "write", trick: "", build: () => content });
-      const texts = [...filesIn(done.outputDir).values()].map((written) => written.toString("utf8"));
-      // A TAR file is not compressed, so its text also shows where it was read as text; its header does then too.
-      const text = done.outcome.status === "ok" && !done.outcome.text.includes("ustar") ? done.outcome.text : "";
-      const told = text.replace(/\s+/g, " ").includes(INSIDE_TEXT);
-      if (texts.includes(INSIDE_TEXT) || told) unpacksInside.add(`${name} > ${inner}`);
+      if (reachedInside(done)) unpacksInside.add(`${name} > ${inner}`);
     });
 
     const hung = new Set<string>();
