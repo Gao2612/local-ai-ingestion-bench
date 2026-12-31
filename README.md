@@ -75,7 +75,7 @@ If your parser hands work to something slower, such as a render queue or a headl
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.20.1
   with:
     adapter: "./security/my-adapter.mjs" # omit to run reference --self-test
     format: "sarif"
@@ -86,7 +86,7 @@ For a parser in another language, pass the command that starts it as `adapter-cm
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.20.1
   with:
     adapter-cmd: "python3 ./security/my_adapter.py"
     format: "sarif"

@@ -75,7 +75,7 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.20.1
   with:
     adapter: "./security/my-adapter.mjs" # 省略则运行内置 --self-test
     format: "sarif"
@@ -86,7 +86,7 @@ node dist/cli.js --adapter-cmd "python3 ./my_parser_adapter.py" --format sarif -
 
 ```yaml
 - name: Run AI ingestion security benchmark
-  uses: Gao2612/local-ai-ingestion-bench@v0.17.0
+  uses: Gao2612/local-ai-ingestion-bench@v0.20.1
   with:
     adapter-cmd: "python3 ./security/my_adapter.py"
     format: "sarif"
