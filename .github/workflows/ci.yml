@@ -20,6 +20,12 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run bench:demo
+      - name: Install globally from Git, as from GitHub
+        shell: bash
+        run: |
+          root="$(pwd -W 2>/dev/null || pwd)"
+          npm install -g "git+file:///${root#/}#$(git rev-parse HEAD)"
+          cd "$RUNNER_TEMP" && local-ai-ingestion-bench --self-test
       - name: Smoke test SARIF 2.1.0 & binary corpus emission
         run: |
           node dist/cli.js --self-test --format sarif --output /tmp/bench.sarif
@@ -49,6 +55,12 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Install globally from Git, as from GitHub
+        shell: bash
+        run: |
+          root="$(pwd -W 2>/dev/null || pwd)"
+          npm install -g "git+file:///${root#/}#$(git rev-parse HEAD)"
+          cd "$RUNNER_TEMP" && local-ai-ingestion-bench --self-test
       - name: Run this action with a cross-language adapter command
         uses: ./
         with:

@@ -1,6 +1,6 @@
 {
   "name": "local-ai-ingestion-bench",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "description": "Defensive canary benchmark suite for testing local AI document/RAG ingestion pipelines against offline-to-online SSRF, rendering XSS, hidden Unicode smuggling, and archive path traversal.",
   "type": "module",
   "bin": {
@@ -8,9 +8,16 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "corpus",
+    "examples",
+    "scripts",
+    "README.zh-CN.md"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepare": "npm run build",
+    "prepare": "node scripts/prepare.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
     "bench:demo": "npm run build && node dist/cli.js --self-test"
