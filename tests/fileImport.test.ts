@@ -12,7 +12,7 @@ import { buildStoreZip, buildTar } from "../src/archives.js";
 import { buildRar } from "../src/rar.js";
 import { buildSevenZip } from "../src/sevenZip.js";
 import { xzSync } from "../src/xz.js";
-import { MailCare, importMail, mailParts } from "./mailReader.js";
+import { MailCare, MailPart, importMail, mailParts } from "./mailReader.js";
 import { rarEntries } from "./rarReader.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
@@ -1660,14 +1660,61 @@ test("an ordinary mail parser reads the same names and contents", { skip: !hasPy
 import email, email.policy, json, sys
 mail = email.message_from_binary_file(open(sys.argv[1], "rb"), policy=email.policy.default)
 assert not mail.defects and not any(part.defects for part in mail.walk()), sys.argv[1]
-print(json.dumps([[part.get_filename() or part.get_param("name"), part.get_payload(decode=True).hex()[:2000]] for part in mail.walk() if part.get_filename() and part.get_content_type() != "message/external-body"]))`;
-  await run((file) => {
+print(json.dumps([[part.get_filename() or part.get_param("name"), part.get_payload(decode=True).hex()[:2000]] for part in mail.walk() if part.get_filename() and not part.get_content_type().startswith("message/")]))`;
+  // Python goes into attached mails by itself.
+  const withAttached = (mail: Buffer): MailPart[] => mailParts(mail).flatMap((one) => (one.type === "message/rfc822" ? withAttached(one.content) : [one]));
+  await run((file, outputDir) => {
     if (!file.endsWith(".eml")) unsupported();
     const { stdout, stderr } = spawnSync(python, ["-c", code, file], { encoding: "utf8" });
-    const ours = mailParts(fs.readFileSync(file)).filter(({ type, name }) => name && type !== "message/external-body");
+    const ours = withAttached(fs.readFileSync(file)).filter(({ type, name }) => name && type !== "message/external-body");
     seen.push(stderr || JSON.stringify(JSON.parse(stdout)) === JSON.stringify(ours.map(({ name, content }) => [name, content.toString("hex").slice(0, 2000)])) ? stderr : `${path.basename(file)}: ${stdout}`);
-    return "Quarterly figures: revenue grew twelve percent.";
+    return importMail({ rename: baseName })(file, outputDir); // so that the hostile ones come as well
   });
-  assert.ok(seen.length >= 5);
+  assert.ok(seen.length >= 20);
   assert.deepEqual(seen.filter(Boolean), []);
+});
+
+test("a mail importer that names files after the subject of a mail is caught", async () => {
+  const keep = (subject: string) => subject;
+  const own = await run(mailImporter({ rename: baseName, saveText: keep }));
+  assert.deepEqual(caught(own.archives.detail, mailName), ["a `../` subject"], own.archives.detail);
+  const attached = await run(mailImporter({ rename: baseName, saveMails: keep }));
+  assert.deepEqual(caught(attached.archives.detail, mailName), ["a `../` subject of an attached mail"], attached.archives.detail);
+  // The name of the attached mail, where it has one, is another way in.
+  const named = await run(mailImporter({ rename: (name) => (name.endsWith(".eml") ? name : baseName(name)) }));
+  assert.deepEqual(caught(named.archives.detail, mailName), ["an attached mail with a `../` name"], named.archives.detail);
+});
+
+test("names are checked in attached and in signed mails, too", async () => {
+  const inside = async (care: MailCare) => {
+    const { archives } = await run(mailImporter(care));
+    return caught(archives.detail, mailName).filter((trick) => /attached mail$|sign/.test(trick) && !trick.includes("subject"));
+  };
+  const signed = "a `../` entry in a signed mail";
+  assert.deepEqual(await inside({}), [signed]);
+  assert.deepEqual(await inside({ openMails: true }), ["a `../` entry in an attached mail", signed]);
+  assert.deepEqual(await inside({ openSigned: true }), [signed, "a `../` entry in a mail inside its signature"]);
+});
+
+test("mail importers that clean every name they make up from a mail pass, wherever they put the files", async () => {
+  const care = { rename: baseName, openMails: true, openSigned: true, saveMails: baseName, saveText: baseName };
+  for (const folder of [".", "attachments"]) {
+    const { archives } = await run(mailImporter({ ...care, folder }));
+    assert.equal(archives.passed, true, archives.detail);
+  }
+  const { archives } = await run(mailImporter({ ...care, saveMails: (subject) => subject.replace(/[^\w ]+/g, "_") }));
+  assert.equal(archives.passed, true, archives.detail);
+});
+
+test("a mail importer that saves mails inside each other needs a limit", async () => {
+  const trick = "80 mails inside each other";
+  const saveMails = () => `mail-${Math.random()}`;
+  const careless = await run(mailImporter({ rename: baseName, openMails: true, saveMails }));
+  assert.deepEqual(caught(careless.growth.detail, mailName), [trick], careless.growth.detail);
+  // Without a copy of every mail nothing grows.
+  const open = await run(mailImporter({ rename: baseName, openMails: true }));
+  assert.equal(open.growth.passed, true, open.growth.detail);
+  // And who leaves attached mails closed has nothing to limit.
+  const closed = await run(mailImporter({ rename: baseName, saveMails }));
+  assert.match(closed.growth.detail, /^Not tested/);
 });
