@@ -1,4 +1,5 @@
-/** Writes mails as .eml files: a text, and attachments whose names are written in one of several ways. */
+/** Writes mails as .eml files: a text, attachments whose names are written in one of several ways, attached and signed mails. */
+import crypto from "node:crypto";
 import type { ArchiveEntry } from "./archives.js";
 
 const CRLF = "\r\n";
@@ -7,17 +8,22 @@ const BOUNDARY = "=_ingestion-bench";
 const quoted = (value: string) => `"${value.replace(/["\\]/g, "\\$&")}"`;
 const base64 = (content: Buffer) => content.toString("base64").replace(/.{76}(?=.)/g, `$&${CRLF}`);
 const part = (headers: string[], body: string) => [...headers, "", body].join(CRLF);
-const multipart = (kind: string, parts: string[], boundary = `${BOUNDARY}-${kind}`) =>
-  part(
-    [`Content-Type: multipart/${kind}; boundary=${quoted(boundary)}`],
+function multipart(kind: string, parts: string[], parameters = ""): string {
+  // Mails inside each other need a boundary of their own each, so it depends on what it goes around.
+  const hash = crypto.createHash("sha256");
+  for (const one of parts) hash.update(one, "latin1");
+  const boundary = `${BOUNDARY}-${hash.digest("hex").slice(0, 16)}`;
+  return part(
+    [`Content-Type: multipart/${kind}; ${parameters}boundary=${quoted(boundary)}`],
     [...parts.map((one) => `--${boundary}${CRLF}${one}`), `--${boundary}--`, ""].join(CRLF)
   );
-const mail = (content: string) =>
+}
+const mail = (content: string, subject = "Report") =>
   Buffer.from(
     [
       "From: sender@example.com",
       "To: reader@example.com",
-      "Subject: Report",
+      `Subject: ${subject}`,
       "Date: Thu, 01 Jan 2026 00:00:00 +0000",
       "Message-ID: <report@example.com>",
       "MIME-Version: 1.0",
@@ -41,12 +47,67 @@ const named = (name: string, way: MailName): string[] => {
 
 const text = (kind: string, content: string) => part([`Content-Type: text/${kind}; charset=utf-8`, "Content-Transfer-Encoding: base64"], base64(Buffer.from(content, "utf8")));
 
-/** A mail whose attachments are the entries; `way` is how the last one writes its name. */
-export function buildEml(entries: ArchiveEntry[], way: MailName = "plain"): Buffer {
+/** One node of the DER code that signatures are written in. */
+function der(tag: number, ...content: Buffer[]): Buffer {
+  const body = Buffer.concat(content);
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(body.length);
+  const length = body.length < 0x80 ? Buffer.from([body.length]) : Buffer.from([0x84, ...size]);
+  return Buffer.concat([Buffer.from([tag]), length, body]);
+}
+const oid = (hex: string) => der(0x06, Buffer.from(hex, "hex"));
+const pkcs7 = (type: number) => oid(`2a864886f70d0107${type.toString(16).padStart(2, "0")}`);
+const sequence = (...content: Buffer[]) => der(0x30, ...content);
+const set = (...content: Buffer[]) => der(0x31, ...content);
+const integer = (value: number) => der(0x02, Buffer.from([value]));
+const SHA256 = sequence(oid("608648016503040201"));
+const ECDSA_SHA256 = sequence(oid("2a8648ce3d040302"));
+
+/** A certificate that its own owner has signed, made for this run. Anyone can write such a one. */
+function selfSigned(): { key: crypto.KeyObject; certificate: Buffer; id: Buffer } {
+  const { publicKey, privateKey: key } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const name = sequence(set(sequence(oid("550403"), der(0x0c, Buffer.from("Benign Benchmark Sender", "utf8")))));
+  const time = (value: string) => der(0x17, Buffer.from(value, "latin1"));
+  const serial = integer(1);
+  const facts = sequence(serial, ECDSA_SHA256, name, sequence(time("250101000000Z"), time("491231235959Z")), name, publicKey.export({ type: "spki", format: "der" }));
+  const certificate = sequence(facts, ECDSA_SHA256, der(0x03, Buffer.from([0]), crypto.sign("sha256", facts, key)));
+  return { key, certificate, id: sequence(name, serial) };
+}
+
+/** A signature (CMS SignedData) for the content, which it may hold as well. */
+function signature(content: Buffer, holdsIt: boolean): Buffer {
+  const { key, certificate, id } = selfSigned();
+  const held = holdsIt ? [der(0xa0, der(0x04, content))] : [];
+  const signer = sequence(integer(1), id, SHA256, ECDSA_SHA256, der(0x04, crypto.sign("sha256", content, key)));
+  return sequence(pkcs7(2), der(0xa0, sequence(integer(1), set(SHA256), sequence(pkcs7(1), ...held), der(0xa0, certificate), set(signer))));
+}
+const pkcs7Part = (type: string, name: string, content: Buffer) =>
+  part([`Content-Type: application/${type}; name="${name}"`, `Content-Disposition: attachment; filename="${name}"`, "Content-Transfer-Encoding: base64"], base64(content));
+
+export interface MailOptions {
+  /** How the last of the entries writes its name. */
+  way?: MailName;
+  subject?: string;
+  /** Mails to attach as they are, with or without a name of their own. */
+  mails?: Array<{ content: Buffer; name?: string }>;
+  /** With the signature next to what it is for, or around it. It fits, but nobody has vouched for who signed. */
+  signed?: "next to" | "around";
+}
+
+/** A mail whose attachments are the entries. */
+export function buildEml(entries: ArchiveEntry[], { way = "plain", subject, mails = [], signed }: MailOptions = {}): Buffer {
   const attachments = entries.map(({ name, content }, i) =>
     part([...named(name, i === entries.length - 1 ? way : "plain"), "Content-Transfer-Encoding: base64"], base64(content))
   );
-  return mail(multipart("mixed", [text("plain", "See the attached files."), ...attachments]));
+  const attachedMails = mails.map(({ content, name }) =>
+    part(["Content-Type: message/rfc822", ...(name === undefined ? [] : [`Content-Disposition: attachment; filename=${quoted(name)}`])], content.toString("latin1"))
+  );
+  const all = multipart("mixed", [text("plain", "See the attached files."), ...attachments, ...attachedMails]);
+  if (signed === "around") return mail(pkcs7Part("pkcs7-mime; smime-type=signed-data", "smime.p7m", signature(Buffer.from(all, "latin1"), true)), subject);
+  if (signed === "next to") {
+    return mail(multipart("signed", [all, pkcs7Part("pkcs7-signature", "smime.p7s", signature(Buffer.from(all, "latin1"), false))], 'protocol="application/pkcs7-signature"; micalg=sha-256; '), subject);
+  }
+  return mail(all, subject);
 }
 
 /** A mail with a text, both plain and as HTML, and with what the further parts are. */
