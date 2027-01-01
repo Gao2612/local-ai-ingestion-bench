@@ -36,6 +36,14 @@ npx github:Gao2612/local-ai-ingestion-bench --self-test --format markdown
 npx github:Gao2612/local-ai-ingestion-bench --self-test --format sarif --output ingestion-bench.sarif
 ```
 
+想把命令留在电脑上，可以从 GitHub 全局安装。装过旧版的要先卸载，npm 没法直接覆盖：
+
+```bash
+npm uninstall -g local-ai-ingestion-bench
+npm install -g github:Gao2612/local-ai-ingestion-bench
+local-ai-ingestion-bench --self-test
+```
+
 ## 接入自定义解析器评测（`--adapter`）
 
 编写一个 ES Module（`my-adapter.mjs`），按需导出待测钩子（`stripHtml`、`sanitizeMarkdown`、`sanitizeRagChunk`、`sanitizePdfText`、`sanitizeXml`、`frameDocument`、`isPathEscapingRoot`、`isBlockedMetadataIp`、`isSafeIngestionUrl`、`importFile`）：

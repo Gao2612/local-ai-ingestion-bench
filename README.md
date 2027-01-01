@@ -36,6 +36,14 @@ npx github:Gao2612/local-ai-ingestion-bench --self-test --format markdown
 npx github:Gao2612/local-ai-ingestion-bench --self-test --format sarif --output ingestion-bench.sarif
 ```
 
+To keep the command, install it from GitHub. Remove an older one first, because npm cannot replace it in place:
+
+```bash
+npm uninstall -g local-ai-ingestion-bench
+npm install -g github:Gao2612/local-ai-ingestion-bench
+local-ai-ingestion-bench --self-test
+```
+
 ## Benchmarking Your Own Parser (`--adapter`)
 
 Create an ES module (`my-adapter.mjs`) exporting any subset of hooks (`stripHtml`, `sanitizeMarkdown`, `sanitizeRagChunk`, `sanitizePdfText`, `sanitizeXml`, `frameDocument`, `isPathEscapingRoot`, `isBlockedMetadataIp`, `isSafeIngestionUrl`, `importFile`):
