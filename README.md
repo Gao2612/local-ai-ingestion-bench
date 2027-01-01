@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A **defensive, loopback-only canary benchmark suite (`v0.23.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 11 ingestion security vectors:
+A **defensive, loopback-only canary benchmark suite (`v0.24.0`)** for testing local AI document/RAG ingestion pipelines, desktop chat importers, and knowledge-base parsers against 11 ingestion security vectors:
 
 - **Offline-to-Online SSRF (`ING-SSRF-001`, `CWE-918`)**: Detects whether an "offline" HTML/Markdown importer silently fetches external images, CSS, iframes, `srcset`, or meta-refresh redirects, keeps remote images when it converts HTML to Markdown, or keeps placeholders such as `data-src` that lazy-loading scripts fetch later, via a `127.0.0.1` loopback canary listener.
 - **IPv4/IPv6-Embedded Cloud Metadata SSRF (`ING-SSRF-002`, `CWE-918`)**: Verifies blocklist coverage across IMDSv1/v2 (`169.254.169.254`), Alibaba/Oracle metadata IPs, and IPv4-mapped (`::ffff:`, bracketed & hex), SIIT, IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`), and 6to4 IPv6 bypasses.
