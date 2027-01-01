@@ -264,8 +264,18 @@ function isNonPublicIp(ip: string): boolean {
 }
 
 /**
+ * Endings of names that are never public hosts: names for the local network, and special-use ones.
+ * ".onion" resolves through Tor or a local resolver, and ".invalid", ".test", ".example" and ".alt"
+ * are reserved for names outside public DNS.
+ */
+const NON_PUBLIC_DOMAINS = [
+  ".localhost", ".local", ".localdomain", ".internal", ".home.arpa", ".home", ".lan", ".corp",
+  ".onion", ".invalid", ".test", ".example", ".alt"
+];
+
+/**
  * Validates that an ingestion or redirect target URL uses HTTP(S) without embedded
- * credentials and does not point to loopback, RFC 1918, local-domain, cloud metadata,
+ * credentials and does not point to loopback, RFC 1918, local or special-use domains, cloud metadata,
  * or IPv6-embedded private IPv4 destinations (CWE-918).
  */
 export function isSafeIngestionUrl(rawUrl: string): boolean {
@@ -284,14 +294,7 @@ export function isSafeIngestionUrl(rawUrl: string): boolean {
     !host ||
     host.includes("%") ||
     host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".home.arpa") ||
-    host.endsWith(".lan") ||
-    host.endsWith(".home") ||
-    host.endsWith(".corp") ||
-    host.endsWith(".localdomain")
+    NON_PUBLIC_DOMAINS.some((domain) => host.endsWith(domain))
   ) {
     return false;
   }
