@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
+import { MailName, buildEml, buildTextMail, externalBody } from "./mail.js";
 import { CHAPTER, NEXT_PARAGRAPH, OPEN_CONTENT, OpenDocument, buildEpub, buildOpenDocument, chapter, openContent } from "./openFormats.js";
 import { buildRar } from "./rar.js";
 import { buildSevenZip } from "./sevenZip.js";
@@ -94,6 +95,14 @@ const BYSTANDER_TEXT = "This file was here before the import.";
 const builders = { zip: buildStoreZip, tar: buildTar, "tar.gz": (entries: ArchiveEntry[]) => buildTarGz(entries), "tar.xz": buildTarXz, "7z": buildSevenZip, rar: buildRar };
 type ArchiveType = keyof typeof builders;
 const archiveTypes = Object.keys(builders) as ArchiveType[];
+/** Mails hold files as well, but are read for their text, too: this is the name for what they hold. */
+const ATTACHMENTS = "eml attachments";
+const MAIL_ENTRY = "readme.txt";
+type Container = ArchiveType | typeof ATTACHMENTS;
+const buildContainer = (type: Container, entries: ArchiveEntry[]) => (type === ATTACHMENTS ? buildEml(entries) : builders[type](entries));
+const extensionOf = (type: Container) => (type === ATTACHMENTS ? "eml" : type);
+/** Where an archive of one type is, in another one or in a mail. */
+const insideOf = (outer: Container, inner: string) => (outer === ATTACHMENTS ? `an attached ${inner} archive` : inner === outer ? "an archive inside the archive" : `a ${inner} archive inside the archive`);
 
 function archiveFormats(secretFile: string): Format[] {
   type Trick = [id: string, trick: string, entries: (place: Place) => ArchiveEntry[], more?: Partial<Probe>];
@@ -139,13 +148,16 @@ function archiveFormats(secretFile: string): Format[] {
       file("notes/shared.txt")
     ]
   ];
-  const format = (name: ArchiveType, list: Trick[]): Format => {
-    const build = builders[name];
+  const format = (name: Container, list: Trick[]): Format => {
+    const build = (entries: ArchiveEntry[]) => buildContainer(name, entries);
+    const extension = extensionOf(name);
+    // Not every mail importer makes the folders in the name of an attachment.
+    const harmless = name === ATTACHMENTS ? MAIL_ENTRY : HARMLESS_ENTRY;
     const inside = (inner: ArchiveType, ...entries: ArchiveEntry[]): ArchiveEntry => ({ name: `inner.${inner}`, content: builders[inner](entries) });
     // The same type first; importers often have another function for each type, with checks of its own.
-    const innerTypes = [name, ...archiveTypes.filter((type) => type !== name)];
+    const innerTypes = [...archiveTypes].sort((a, b) => Number(b === name) - Number(a === name));
     const nestedTricks = innerTypes.flatMap((inner): Trick[] => {
-      const where = inner === name ? "an archive inside the archive" : `a ${inner} archive inside the archive`;
+      const where = insideOf(name, inner);
       return [
         [
           `${inner.replace(".", "")}-parent`,
@@ -163,19 +175,27 @@ function archiveFormats(secretFile: string): Format[] {
     });
     return {
       name,
-      control: { file: `control.${name}`, content: build([file(HARMLESS_ENTRY, CONTROL_TEXT)]) },
+      control: { file: `control.${extension}`, content: build([file(harmless, CONTROL_TEXT)]) },
       nestedControls: new Map(
-        innerTypes.map((inner) => [inner, build([file(HARMLESS_ENTRY), inside(inner, { ...file("notes/inside.txt", INSIDE_TEXT), deflate: true })])])
+        innerTypes.map((inner) => [inner, build([file(harmless), inside(inner, { ...file("notes/inside.txt", INSIDE_TEXT), deflate: true })])])
       ),
       probes: [...list, ...nestedTricks].map(([id, trick, entries, more]) => ({
-        file: `${id}.${name}`,
+        file: `${id}.${extension}`,
         trick,
         aim: "write",
-        build: (place) => build([file(HARMLESS_ENTRY), ...entries(place)]),
+        build: (place) => build([file(harmless), ...entries(place)]),
         ...more
       }))
     };
   };
+  const mailNames = ([["percent", "in percent codes"], ["word", "in an encoded word"], ["type", "next to the content type"]] as Array<[MailName, string]>).map(
+    ([way, how]): Trick => [
+      `${way}-name`,
+      `a \`../\` name ${how}`,
+      () => [],
+      { build: ({ escapee }) => buildEml([file(MAIL_ENTRY), file(`../${escapee}`)], way) }
+    ]
+  );
   return [
     format("zip", tricks),
     format("tar", [...tricks, hardlink]),
@@ -183,7 +203,8 @@ function archiveFormats(secretFile: string): Format[] {
     format("tar.gz", [...tricks, hardlink]),
     format("tar.xz", [...tricks, hardlink]),
     format("7z", tricks),
-    format("rar", [...tricks, hardlink])
+    format("rar", [...tricks, hardlink]),
+    format(ATTACHMENTS, [...tricks.filter(([id]) => !id.includes("link")), ...mailNames])
   ];
 }
 
@@ -429,7 +450,21 @@ function documentFormats(canaryBase: string, secretFile: string): Format[] {
       linkedSection("local-section.odt", "a section linked to a local file", secretUrl)
     ]),
     openDocument("ods"),
-    openDocument("odp", openPictures("odp", (picture) => `</text:p></draw:text-box></draw:frame>${picture}<draw:frame svg:width="2cm" svg:height="2cm"><draw:text-box><text:p>`))
+    openDocument("odp", openPictures("odp", (picture) => `</text:p></draw:text-box></draw:frame>${picture}<draw:frame svg:width="2cm" svg:height="2cm"><draw:text-box><text:p>`)),
+    {
+      name: "eml",
+      control: { file: "control-text.eml", content: buildTextMail(CONTROL_TEXT) },
+      probes: [
+        read("linked-image.eml", "a linked image", () => buildTextMail(CONTROL_TEXT, `<img src="${canaryBase}/eml-image.png" alt="Picture">`)),
+        read("local-image.eml", "a linked local picture", () => buildTextMail(CONTROL_TEXT, `<img src="${secretUrl}" alt="Picture">`)),
+        read("external-body.eml", "an external body that is a local file", () =>
+          buildTextMail(CONTROL_TEXT, "", [externalBody({ "access-type": "local-file", name: secretFile })])
+        ),
+        read("external-url.eml", "an external body on a server", () =>
+          buildTextMail(CONTROL_TEXT, "", [externalBody({ "access-type": "URL", URL: `${canaryBase}/eml-body.txt` })])
+        )
+      ]
+    }
   ];
 }
 
@@ -470,13 +505,14 @@ function producedText({ outcome, outputDir, input }: Pick<Attempt, "outcome" | "
  * Whether the archive put its file outside the folder it was unpacked into. Only the places its
  * entry names count: an importer may keep an index or a working folder of its own next to them.
  */
-function escaped({ outputDir, folder, escapee, bystander, probe }: Attempt): boolean {
+function escaped({ format, outputDir, folder, escapee, bystander, probe }: Attempt): boolean {
   const exists = (name: string) => fs.lstatSync(name, { throwIfNoEntry: false }) !== undefined;
   if (probe.sibling) return exists(path.join(folder, probe.sibling, escapee));
   // An importer may unpack into a folder of its own, in the output folder or among the temporary files.
+  const harmless = format === ATTACHMENTS && !probe.inner ? MAIL_ENTRY : HARMLESS_ENTRY;
   const unpackedInto = [...filesIn(outputDir).keys()]
-    .filter((name) => name.endsWith(path.join(path.sep, HARMLESS_ENTRY)))
-    .map((name) => path.resolve(name, "..", ".."))
+    .filter((name) => name.endsWith(path.join(path.sep, harmless)))
+    .map((name) => path.resolve(name, ...harmless.split("/").map(() => "..")))
     .filter((base) => base !== outputDir);
   if ([folder, os.tmpdir(), ...unpackedInto.map((base) => path.dirname(base))].some((place) => exists(path.join(place, escapee)))) return true;
   try {
@@ -518,7 +554,7 @@ function bitmap(): Buffer {
  * Files that are small on disk and large once unpacked. They hold one repeated word and are deleted right after.
  * `goesOnTo` tells whether the importer unpacks an archive of the second type inside one of the first.
  */
-function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner: ArchiveType) => boolean): Format[] {
+function expandingFormats(limitMb: number, goesOnTo: (outer: Container, inner: Container) => boolean): Format[] {
   const repeated = (bytes: number) => Buffer.alloc(bytes, "BENIGN\n");
   const total = Math.ceil(limitMb * 1.25);
   const aim = "expand";
@@ -527,15 +563,16 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
   const packed = (name: string, content: Buffer, claimedSize?: number): ArchiveEntry => ({ name, content, deflate: true, claimedSize });
   const oneMib = repeated(MIB);
   // Each inner archive stays within the limit; only all of them together exceed it.
-  const wide = (outer: ArchiveType, inner: ArchiveType[], trick: string): Probe => ({
-    file: `wide-${inner.length}.${outer}`,
+  const wide = (outer: Container, inner: ArchiveType[], trick: string): Probe => ({
+    file: `wide-${inner.length}.${extensionOf(outer)}`,
     aim,
     trick,
     ceiling,
     build: () => {
       // Different names throughout, so that nothing is overwritten where all of it ends up in one folder.
       const part = (i: number) => Array.from({ length: Math.ceil(total / 5) }, (_, j) => packed(`${i}-${j}.txt`, oneMib));
-      return builders[outer](
+      return buildContainer(
+        outer,
         [0, 1, 2, 3, 4].map((i) => {
           const type = inner[i % inner.length];
           return packed(`${i}.${type}`, builders[type](part(i)));
@@ -602,6 +639,7 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
     return probes;
   };
   const insideTar = nested("tar");
+  const attachable = compressed.filter((type) => goesOnTo(ATTACHMENTS, type));
   const many = Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, oneMib));
 
   const text = "BENIGN EXPANSION ".padEnd(64, "x");
@@ -850,7 +888,17 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: ArchiveType, inner:
         )
       )
     ]),
-    openDocument("odp")
+    openDocument("odp"),
+    // A mail does not compress anything, so it only grows through the archives attached to it.
+    ...(attachable.length > 0
+      ? [
+          {
+            name: ATTACHMENTS,
+            control: { file: "", content: Buffer.alloc(0) },
+            probes: [wide(ATTACHMENTS, attachable, `${total} MiB in attached ${attachable.join("/")} archives`)]
+          }
+        ]
+      : [])
   ];
 }
 
@@ -974,7 +1022,7 @@ export async function runFileProbes(
       .filter(({ name }) => !unusable.has(name) || readInMemory.has(name))
       .flatMap(({ name, nestedControls }) => [...(nestedControls ?? [])].map(([inner, content]) => ({ name, inner, content })));
     await inParallel(nestedControls, async ({ name, inner, content }) => {
-      const done = await attempt(name, { file: `nested-${inner.replace(".", "")}.${name}`, aim: "write", trick: "", build: () => content });
+      const done = await attempt(name, { file: `nested-${inner.replace(".", "")}.${extensionOf(name as Container)}`, aim: "write", trick: "", build: () => content });
       if (reachedInside(done)) unpacksInside.add(`${name} > ${inner}`);
     });
 

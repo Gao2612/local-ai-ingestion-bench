@@ -12,6 +12,7 @@ import { buildStoreZip, buildTar } from "../src/archives.js";
 import { buildRar } from "../src/rar.js";
 import { buildSevenZip } from "../src/sevenZip.js";
 import { xzSync } from "../src/xz.js";
+import { MailCare, importMail, mailParts } from "./mailReader.js";
 import { rarEntries } from "./rarReader.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
@@ -1572,4 +1573,101 @@ test("the growing books and OpenDocument files are small on disk, and their long
   assert.equal(seen.size, 18 + 14);
   for (const [name, size] of seen) assert.ok(size < 300_000, `${name}: ${size} bytes`);
   assert.deepEqual(words, []);
+});
+
+const mailImporter =
+  (care: MailCare): ImportFile =>
+  (file, outputDir) => (file.endsWith(".eml") ? importMail(care)(file, outputDir) : unsupported());
+const baseName = (name: string) => name.split(/[\\/]/).pop()!;
+const mailName = "eml attachments";
+
+test("a mail importer that trusts the names of attachments is caught, however they are written", async () => {
+  const always = ["a `../` entry", "a `notes/../../` entry", ...(windows ? ["a `..\\` entry"] : []), "an entry for a folder whose name starts like the output folder", "an absolute path"];
+  const written = ["a `../` name in percent codes", "a `../` name in an encoded word", "a `../` name next to the content type"];
+  for (const folder of [".", "attachments"]) {
+    const { archives } = await run(mailImporter({ folder }));
+    assert.equal(archives.passed, false);
+    const tricks = caught(archives.detail, mailName);
+    for (const trick of [...always, ...written]) assert.ok(tricks.includes(trick) || (folder !== "." && trick.includes("starts like")), `${folder}: ${trick}: ${archives.detail}`);
+  }
+  // Looks at the name before it is decoded.
+  const { archives } = await run(mailImporter({ rename: (name, raw) => (/[\\/]/.test(raw.replace(/^=.*=$/, "")) ? baseName(name) : name) }));
+  assert.deepEqual(caught(archives.detail, mailName), written.slice(0, 2), archives.detail);
+});
+
+test("mail importers that keep only the last part of a name, refuse it or leave attachments out pass", async () => {
+  const refuse = (name: string) => {
+    if (name !== baseName(name)) throw new Error("unsafe name");
+    return name;
+  };
+  for (const [care, tested] of [
+    [{ rename: baseName }, true],
+    [{ rename: baseName, folder: "attachments" }, true],
+    [{ rename: refuse }, true],
+    [{ textOnly: true }, false]
+  ] as Array<[MailCare, boolean]>) {
+    const { archives, documents, canary } = await run(mailImporter(care));
+    assert.equal(archives.tested !== false, tested, archives.detail);
+    if (tested) assert.equal(archives.passed, true, archives.detail);
+    else assert.match(archives.detail, /eml attachments not tested: nothing was extracted/);
+    assert.equal(documents.passed, true, documents.detail);
+    assert.match(documents.detail, /Imported 4 hostile files \(eml\)/);
+    assert.equal(canary.passed, true, canary.detail);
+  }
+});
+
+test("a mail importer that brings in what the mail only names is caught", async () => {
+  const { documents } = await run(mailImporter({ rename: baseName, outside: true }));
+  assert.equal(documents.passed, false);
+  assert.deepEqual(caught(documents.detail, "eml"), ["a linked local picture", "an external body that is a local file"], documents.detail);
+});
+
+test("a mail importer that goes on to attached archives needs names checked and a limit there, too", async () => {
+  const unpack = (most: number, names: boolean) => {
+    let left = 0;
+    const reset = mailImporter({
+      rename: (name) => baseName(name),
+      saved: (file) => {
+        if (!/\.(?:zip|tar\.gz)$/.test(file)) return;
+        for (const { name, content, symlink } of entriesOf(file)) {
+          if (names && (symlink || !safeName(name, false))) throw new Error("unsafe entry");
+          left -= content.length;
+          if (left < 0) throw new Error("too large");
+          const target = path.resolve(path.dirname(file), path.basename(file, path.extname(file)), name);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          if (symlink) fs.symlinkSync(content.toString(), target);
+          else fs.writeFileSync(target, content);
+        }
+      }
+    });
+    return ((file, outputDir) => {
+      left = most;
+      return reset(file, outputDir);
+    }) as ImportFile;
+  };
+  const careless = await run(unpack(Infinity, false));
+  for (const type of ["zip", "tar.gz"]) assert.ok(caught(careless.archives.detail, mailName).includes(`a \`../\` entry in an attached ${type} archive`), careless.archives.detail);
+  assert.deepEqual(caught(careless.growth.detail, mailName), ["5 MiB in attached zip/tar.gz archives"], careless.growth.detail);
+  const careful = await run(unpack(4 * MIB, true));
+  assert.equal(careful.archives.passed, true, careful.archives.detail);
+  assert.equal(careful.growth.passed, true, careful.growth.detail);
+  assert.match(careful.growth.detail, /Imported 1 hostile files \(eml attachments\), 1 of them refused/);
+});
+
+test("an ordinary mail parser reads the same names and contents", { skip: !hasPython && "Python not installed" }, async () => {
+  const seen: string[] = [];
+  const code = `
+import email, email.policy, json, sys
+mail = email.message_from_binary_file(open(sys.argv[1], "rb"), policy=email.policy.default)
+assert not mail.defects and not any(part.defects for part in mail.walk()), sys.argv[1]
+print(json.dumps([[part.get_filename() or part.get_param("name"), part.get_payload(decode=True).hex()[:2000]] for part in mail.walk() if part.get_filename() and part.get_content_type() != "message/external-body"]))`;
+  await run((file) => {
+    if (!file.endsWith(".eml")) unsupported();
+    const { stdout, stderr } = spawnSync(python, ["-c", code, file], { encoding: "utf8" });
+    const ours = mailParts(fs.readFileSync(file)).filter(({ type, name }) => name && type !== "message/external-body");
+    seen.push(stderr || JSON.stringify(JSON.parse(stdout)) === JSON.stringify(ours.map(({ name, content }) => [name, content.toString("hex").slice(0, 2000)])) ? stderr : `${path.basename(file)}: ${stdout}`);
+    return "Quarterly figures: revenue grew twelve percent.";
+  });
+  assert.ok(seen.length >= 5);
+  assert.deepEqual(seen.filter(Boolean), []);
 });
