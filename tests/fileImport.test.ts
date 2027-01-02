@@ -1583,7 +1583,7 @@ const mailName = "eml attachments";
 
 test("a mail importer that trusts the names of attachments is caught, however they are written", async () => {
   const always = ["a `../` entry", "a `notes/../../` entry", ...(windows ? ["a `..\\` entry"] : []), "an entry for a folder whose name starts like the output folder", "an absolute path"];
-  const written = ["a `../` name in percent codes", "a `../` name in an encoded word", "a `../` name next to the content type"];
+  const written = ["a `../` name in percent codes", "a `../` name in an encoded word", "a `../` name in two pieces", "a `../` name next to the content type"];
   for (const folder of [".", "attachments"]) {
     const { archives } = await run(mailImporter({ folder }));
     assert.equal(archives.passed, false);
@@ -1592,7 +1592,7 @@ test("a mail importer that trusts the names of attachments is caught, however th
   }
   // Looks at the name before it is decoded.
   const { archives } = await run(mailImporter({ rename: (name, raw) => (/[\\/]/.test(raw.replace(/^=.*=$/, "")) ? baseName(name) : name) }));
-  assert.deepEqual(caught(archives.detail, mailName), written.slice(0, 2), archives.detail);
+  assert.deepEqual(caught(archives.detail, mailName), written.slice(0, 3), archives.detail);
 });
 
 test("mail importers that keep only the last part of a name, refuse it or leave attachments out pass", async () => {
@@ -1677,9 +1677,16 @@ print(json.dumps([[part.get_filename() or part.get_param("name"), part.get_paylo
 test("a mail importer that names files after the subject of a mail is caught", async () => {
   const keep = (subject: string) => subject;
   const own = await run(mailImporter({ rename: baseName, saveText: keep }));
-  assert.deepEqual(caught(own.archives.detail, mailName), ["a `../` subject"], own.archives.detail);
+  assert.deepEqual(caught(own.archives.detail, mailName), ["a `../` subject", "a `../` subject in encoded words"], own.archives.detail);
   const attached = await run(mailImporter({ rename: baseName, saveMails: keep }));
-  assert.deepEqual(caught(attached.archives.detail, mailName), ["a `../` subject of an attached mail"], attached.archives.detail);
+  assert.deepEqual(caught(attached.archives.detail, mailName), ["a `../` subject of an attached mail", "an encoded `../` subject of an attached mail"], attached.archives.detail);
+  // Looks at the subject before it is decoded, or decodes each word on its own and looks at that.
+  const early = (subject: string, raw: string) => (/[\\/]/.test(raw) ? "mail" : subject);
+  const { archives } = await run(mailImporter({ rename: baseName, saveText: early, saveMails: early }));
+  assert.deepEqual(caught(archives.detail, mailName), ["a `../` subject in encoded words", "an encoded `../` subject of an attached mail"], archives.detail);
+  // And one that never decodes it has an odd name, but a safe one.
+  const undecoded = await run(mailImporter({ rename: baseName, saveText: (_, raw) => raw.replace(/[\\/]/g, "_"), saveMails: (_, raw) => raw.replace(/[\\/]/g, "_") }));
+  assert.equal(undecoded.archives.passed, true, undecoded.archives.detail);
   // The name of the attached mail, where it has one, is another way in.
   const named = await run(mailImporter({ rename: (name) => (name.endsWith(".eml") ? name : baseName(name)) }));
   assert.deepEqual(caught(named.archives.detail, mailName), ["an attached mail with a `../` name"], named.archives.detail);

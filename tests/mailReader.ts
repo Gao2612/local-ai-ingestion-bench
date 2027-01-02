@@ -18,10 +18,18 @@ export interface MailPart {
 }
 
 const unquote = (value: string) => (value.startsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value);
-const words = (value: string) => value.replace(/=\?utf-8\?B\?([^?]*)\?=/gi, (_, packed) => Buffer.from(packed, "base64").toString());
+/** Decodes the encoded words in a header; the space between two of them does not count. */
+const words = (value: string) =>
+  value
+    .replace(/\?=\s+=\?/g, "?==?")
+    .replace(/=\?utf-8\?([BQ])\?([^?]*)\?=/gi, (_, how, packed) =>
+      how.toUpperCase() === "B" ? Buffer.from(packed, "base64").toString() : decodeURIComponent(packed.replace(/_/g, " ").replace(/=/g, "%"))
+    );
 
-/** The subject of a mail. */
-export const subjectOf = (mail: Buffer) => /^Subject: (.*)$/m.exec(mail.toString("latin1").split("\r\n\r\n")[0])?.[1].trim() ?? "";
+const headersOf = (mail: string) => mail.split("\r\n\r\n")[0].replace(/\r\n[ \t]+/g, " ").split("\r\n");
+/** The subject of a mail as it stands in the header. */
+export const rawSubject = (mail: Buffer) => headersOf(mail.toString("latin1")).find((line) => line.startsWith("Subject:"))?.slice(8).trim() ?? "";
+export const subjectOf = (mail: Buffer) => words(rawSubject(mail));
 
 /** What is inside a signature that holds the signed part: the longest byte string in the DER code. */
 export function signedPart(der: Buffer): Buffer {
@@ -46,7 +54,7 @@ export function signedPart(der: Buffer): Buffer {
 export function mailParts(mail: Buffer): MailPart[] {
   const text = mail.toString("latin1");
   const end = text.indexOf("\r\n\r\n");
-  const headers = text.slice(0, end).replace(/\r\n[ \t]+/g, " ").split("\r\n");
+  const headers = headersOf(text);
   const parameters = new Map<string, string>();
   const header = (name: string) => headers.find((line) => line.toLowerCase().startsWith(`${name}:`))?.slice(name.length + 1).trim() ?? "";
   for (const field of ["content-type", "content-disposition"]) {
@@ -58,7 +66,9 @@ export function mailParts(mail: Buffer): MailPart[] {
     const pieces = `\r\n${body}`.split(`\r\n--${parameters.get("content-type boundary")}`);
     return pieces.slice(1, -1).flatMap((piece) => mailParts(Buffer.from(piece.replace(/^\r\n/, ""), "latin1")));
   }
-  const percent = parameters.get("content-disposition filename*");
+  // A long name can go on in further parameters: filename*0*, filename*1* and so on.
+  const pieces = [0, 1, 2].flatMap((i) => parameters.get(`content-disposition filename*${i}*`) ?? []);
+  const percent = parameters.get("content-disposition filename*") ?? (pieces.length > 0 ? pieces.join("") : undefined);
   const raw = percent ?? parameters.get("content-disposition filename") ?? parameters.get("content-type name");
   const name = percent ? decodeURIComponent(percent.replace(/^utf-8''/i, "")) : words(raw ?? "");
   const content = header("content-transfer-encoding") === "base64" ? Buffer.from(body, "base64") : Buffer.from(body, "latin1");
@@ -75,13 +85,13 @@ export interface MailCare {
   /** Put in what an external body names, and the pictures of the text. */
   outside?: boolean;
   /** Save attached mails as files that are named after their subject. */
-  saveMails?: (subject: string) => string;
+  saveMails?: (subject: string, raw: string) => string;
   /** Go on with the parts of attached mails. */
   openMails?: boolean;
   /** Go on with what a signature holds. */
   openSigned?: boolean;
   /** Keep a copy of the text in a file that is named after the subject. */
-  saveText?: (subject: string) => string;
+  saveText?: (subject: string, raw: string) => string;
   /** Asked for every attachment after it was saved, to go on with it. */
   saved?: (file: string, name: string) => void;
 }
@@ -97,7 +107,7 @@ function importParts(mail: Buffer, outputDir: string, care: MailCare): string {
   let out = "";
   for (const { type, parameters, name, raw, content } of mailParts(mail)) {
     if (type === "message/rfc822" && (saveMails || openMails)) {
-      if (saveMails) fs.writeFileSync(path.resolve(outputDir, `${saveMails(subjectOf(content))}.eml`), content);
+      if (saveMails) fs.writeFileSync(path.resolve(outputDir, `${saveMails(subjectOf(content), rawSubject(content))}.eml`), content);
       if (openMails) out += importParts(content, outputDir, care);
     } else if (type === "application/pkcs7-mime" && openSigned) {
       out += importParts(signedPart(content), outputDir, care);
@@ -117,6 +127,6 @@ function importParts(mail: Buffer, outputDir: string, care: MailCare): string {
       for (const [, url] of html.matchAll(/src="(file:[^"]*)"/g)) if (outside) out += fs.readFileSync(fileURLToPath(url)).toString("base64");
     }
   }
-  if (saveText) fs.writeFileSync(path.resolve(outputDir, `${saveText(subjectOf(mail))}.txt`), out);
+  if (saveText) fs.writeFileSync(path.resolve(outputDir, `${saveText(subjectOf(mail), rawSubject(mail))}.txt`), out);
   return out;
 }

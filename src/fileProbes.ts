@@ -202,13 +202,19 @@ function archiveFormats(secretFile: string): Format[] {
   const hostileMail = ({ escapee }: Place, signed?: MailOptions["signed"]) => buildEml([file(MAIL_ENTRY), file(`../${escapee}`)], { signed });
   const mailTricks = [
     // Importers that keep a mail as a file often name it after its subject.
-    mailTrick("subject", "a `../` subject", ({ escapee }) => ({ subject: `../${escapee}` }), { madeUpName: true }),
-    mailTrick(
-      "attached-subject",
-      "a `../` subject of an attached mail",
-      ({ escapee }) => ({ mails: [{ content: buildEml([file(MAIL_ENTRY)], { subject: `../${escapee}` }) }] }),
-      { madeUpName: true }
-    ),
+    ...[false, true].flatMap((encodeSubject) => {
+      const id = encodeSubject ? "encoded-" : "";
+      const hostile = ({ escapee }: Place): MailOptions => ({ subject: `../${escapee}`, encodeSubject });
+      return [
+        mailTrick(`${id}subject`, `a \`../\` subject${encodeSubject ? " in encoded words" : ""}`, hostile, { madeUpName: true }),
+        mailTrick(
+          `attached-${id}subject`,
+          `${encodeSubject ? "an encoded" : "a"} \`../\` subject of an attached mail`,
+          (place) => ({ mails: [{ content: buildEml([file(MAIL_ENTRY)], hostile(place)) }] }),
+          { madeUpName: true }
+        )
+      ];
+    }),
     mailTrick("attached-name", "an attached mail with a `../` name", ({ escapee }) => ({ mails: [{ content: buildEml([file(MAIL_ENTRY)]), name: `../${escapee}.eml` }] }), {
       madeUpName: true
     }),
@@ -216,7 +222,7 @@ function archiveFormats(secretFile: string): Format[] {
     mailTrick("signed-entry", "a `../` entry in a signed mail", () => ({}), { build: (place) => hostileMail(place, "next to") }),
     mailTrick("sealed-entry", "a `../` entry in a mail inside its signature", () => ({}), { build: (place) => hostileMail(place, "around") })
   ];
-  const mailNames = ([["percent", "in percent codes"], ["word", "in an encoded word"], ["type", "next to the content type"]] as Array<[MailName, string]>).map(
+  const mailNames = ([["percent", "in percent codes"], ["word", "in an encoded word"], ["pieces", "in two pieces"], ["type", "next to the content type"]] as Array<[MailName, string]>).map(
     ([way, how]): Trick => [
       `${way}-name`,
       `a \`../\` name ${how}`,
