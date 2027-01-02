@@ -33,16 +33,24 @@ const mail = (content: string, subject = "Report") =>
   );
 
 /** The ways to write the name of an attachment. Python's own parser, for one, reads all of them. */
-export type MailName = "plain" | "percent" | "word" | "type";
+export type MailName = "plain" | "percent" | "word" | "pieces" | "type";
 const named = (name: string, way: MailName): string[] => {
   const type = "Content-Type: application/octet-stream";
   if (way === "type") return [`${type}; name=${quoted(name)}`];
   const value = {
     plain: () => `filename=${quoted(name)}`,
     percent: () => `filename*=utf-8''${encodeURIComponent(name)}`,
+    // Cut inside the dots, so that neither piece has a `..` of its own.
+    pieces: () => `filename*0*=utf-8''${encodeURIComponent(name.slice(0, 1))};${CRLF} filename*1*=${encodeURIComponent(name.slice(1))}`,
     word: () => `filename="=?utf-8?B?${Buffer.from(name, "utf8").toString("base64")}?="`
   }[way]();
   return [type, `Content-Disposition: attachment; ${value}`];
+};
+
+/** A subject in two encoded words, one of each kind, which belong together without the space between them. Cut like a name in pieces. */
+const encodedWords = (subject: string): string => {
+  const quotedPrintable = [...Buffer.from(subject.slice(1), "utf8")].map((byte) => (/[a-z0-9]/i.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : `=${byte.toString(16).toUpperCase().padStart(2, "0")}`));
+  return `=?utf-8?B?${Buffer.from(subject.slice(0, 1), "utf8").toString("base64")}?=${CRLF} =?utf-8?Q?${quotedPrintable.join("")}?=`;
 };
 
 const text = (kind: string, content: string) => part([`Content-Type: text/${kind}; charset=utf-8`, "Content-Transfer-Encoding: base64"], base64(Buffer.from(content, "utf8")));
@@ -88,6 +96,8 @@ export interface MailOptions {
   /** How the last of the entries writes its name. */
   way?: MailName;
   subject?: string;
+  /** Write the subject in encoded words. */
+  encodeSubject?: boolean;
   /** Mails to attach as they are, with or without a name of their own. */
   mails?: Array<{ content: Buffer; name?: string }>;
   /** With the signature next to what it is for, or around it. It fits, but nobody has vouched for who signed. */
@@ -95,7 +105,8 @@ export interface MailOptions {
 }
 
 /** A mail whose attachments are the entries. */
-export function buildEml(entries: ArchiveEntry[], { way = "plain", subject, mails = [], signed }: MailOptions = {}): Buffer {
+export function buildEml(entries: ArchiveEntry[], { way = "plain", subject: plainSubject, encodeSubject, mails = [], signed }: MailOptions = {}): Buffer {
+  const subject = encodeSubject && plainSubject ? encodedWords(plainSubject) : plainSubject;
   const attachments = entries.map(({ name, content }, i) =>
     part([...named(name, i === entries.length - 1 ? way : "plain"), "Content-Transfer-Encoding: base64"], base64(content))
   );

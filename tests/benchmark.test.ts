@@ -519,7 +519,7 @@ test("the documented Python example implements every hook and passes", { skip: !
   const payload = await runBenchmark({ corpusDir: CORPUS_DIR, adapter });
   assert.deepEqual(payload.results.filter((r) => !r.passed), []);
   assert.equal(payload.score, 100);
-  assert.match(resultOf(payload, "ING-FILE-001").detail, /\(7z not tested: not supported; rar not tested: not supported; eml attachments not tested: not supported\)/);
+  assert.match(resultOf(payload, "ING-FILE-001").detail, /\(7z not tested: not supported; rar not tested: not supported; eml attachments not tested: not supported; msg attachments not tested: not supported\)/);
 });
 
 test("a command that implements nothing scores 0, and non-boolean guard answers do not count as blocked", async () => {

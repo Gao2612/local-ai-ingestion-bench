@@ -10,9 +10,11 @@ import { constants, gunzipSync, inflateRawSync } from "node:zlib";
 import { IngestionAdapter, OutputLimitError, UnsupportedHookError, createSubprocessAdapter, runBenchmark } from "../src/index.js";
 import { buildStoreZip, buildTar } from "../src/archives.js";
 import { buildRar } from "../src/rar.js";
+import { buildMsg } from "../src/outlook.js";
 import { buildSevenZip } from "../src/sevenZip.js";
 import { xzSync } from "../src/xz.js";
 import { MailCare, MailPart, importMail, mailParts } from "./mailReader.js";
+import { readCompound, readMsg } from "./msgReader.js";
 import { rarEntries } from "./rarReader.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
@@ -1578,12 +1580,39 @@ test("the growing books and OpenDocument files are small on disk, and their long
 const mailImporter =
   (care: MailCare): ImportFile =>
   (file, outputDir) => (file.endsWith(".eml") ? importMail(care)(file, outputDir) : unsupported());
+const msgImporter =
+  (care: MailCare): ImportFile =>
+  (file, outputDir) => (file.endsWith(".msg") ? importMail(care, readMsg)(file, outputDir) : unsupported());
 const baseName = (name: string) => name.split(/[\\/]/).pop()!;
 const mailName = "eml attachments";
+const msgName = "msg attachments";
+/** Goes on with attached .zip and .tar.gz archives, up to so many bytes in all. */
+const withArchives = (importer: (care: MailCare) => ImportFile, most: number, names: boolean): ImportFile => {
+  let left = 0;
+  const unpack = importer({
+    rename: baseName,
+    saved: (file) => {
+      if (!/\.(?:zip|tar\.gz)$/.test(file)) return;
+      for (const { name, content, symlink } of entriesOf(file)) {
+        if (names && (symlink || !safeName(name, false))) throw new Error("unsafe entry");
+        left -= content.length;
+        if (left < 0) throw new Error("too large");
+        const target = path.resolve(path.dirname(file), path.basename(file, path.extname(file)), name);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        if (symlink) fs.symlinkSync(content.toString(), target);
+        else fs.writeFileSync(target, content);
+      }
+    }
+  });
+  return (file, outputDir) => {
+    left = most;
+    return unpack(file, outputDir);
+  };
+};
 
 test("a mail importer that trusts the names of attachments is caught, however they are written", async () => {
   const always = ["a `../` entry", "a `notes/../../` entry", ...(windows ? ["a `..\\` entry"] : []), "an entry for a folder whose name starts like the output folder", "an absolute path"];
-  const written = ["a `../` name in percent codes", "a `../` name in an encoded word", "a `../` name next to the content type"];
+  const written = ["a `../` name in percent codes", "a `../` name in an encoded word", "a `../` name in two pieces", "a `../` name next to the content type"];
   for (const folder of [".", "attachments"]) {
     const { archives } = await run(mailImporter({ folder }));
     assert.equal(archives.passed, false);
@@ -1592,7 +1621,7 @@ test("a mail importer that trusts the names of attachments is caught, however th
   }
   // Looks at the name before it is decoded.
   const { archives } = await run(mailImporter({ rename: (name, raw) => (/[\\/]/.test(raw.replace(/^=.*=$/, "")) ? baseName(name) : name) }));
-  assert.deepEqual(caught(archives.detail, mailName), written.slice(0, 2), archives.detail);
+  assert.deepEqual(caught(archives.detail, mailName), written.slice(0, 3), archives.detail);
 });
 
 test("mail importers that keep only the last part of a name, refuse it or leave attachments out pass", async () => {
@@ -1622,37 +1651,17 @@ test("a mail importer that brings in what the mail only names is caught", async 
   assert.deepEqual(caught(documents.detail, "eml"), ["a linked local picture", "an external body that is a local file"], documents.detail);
 });
 
-test("a mail importer that goes on to attached archives needs names checked and a limit there, too", async () => {
-  const unpack = (most: number, names: boolean) => {
-    let left = 0;
-    const reset = mailImporter({
-      rename: (name) => baseName(name),
-      saved: (file) => {
-        if (!/\.(?:zip|tar\.gz)$/.test(file)) return;
-        for (const { name, content, symlink } of entriesOf(file)) {
-          if (names && (symlink || !safeName(name, false))) throw new Error("unsafe entry");
-          left -= content.length;
-          if (left < 0) throw new Error("too large");
-          const target = path.resolve(path.dirname(file), path.basename(file, path.extname(file)), name);
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          if (symlink) fs.symlinkSync(content.toString(), target);
-          else fs.writeFileSync(target, content);
-        }
-      }
-    });
-    return ((file, outputDir) => {
-      left = most;
-      return reset(file, outputDir);
-    }) as ImportFile;
-  };
-  const careless = await run(unpack(Infinity, false));
-  for (const type of ["zip", "tar.gz"]) assert.ok(caught(careless.archives.detail, mailName).includes(`a \`../\` entry in an attached ${type} archive`), careless.archives.detail);
-  assert.deepEqual(caught(careless.growth.detail, mailName), ["5 MiB in attached zip/tar.gz archives"], careless.growth.detail);
-  const careful = await run(unpack(4 * MIB, true));
-  assert.equal(careful.archives.passed, true, careful.archives.detail);
-  assert.equal(careful.growth.passed, true, careful.growth.detail);
-  assert.match(careful.growth.detail, /Imported 1 hostile files \(eml attachments\), 1 of them refused/);
-});
+for (const [importer, name] of [[mailImporter, mailName], [msgImporter, msgName]] as const) {
+  test(`a mail importer that goes on to attached archives needs names checked and a limit there, too: ${name}`, async () => {
+    const careless = await run(withArchives(importer, Infinity, false));
+    for (const type of ["zip", "tar.gz"]) assert.ok(caught(careless.archives.detail, name).includes(`a \`../\` entry in an attached ${type} archive`), careless.archives.detail);
+    assert.deepEqual(caught(careless.growth.detail, name), ["5 MiB in attached zip/tar.gz archives"], careless.growth.detail);
+    const careful = await run(withArchives(importer, 4 * MIB, true));
+    assert.equal(careful.archives.passed, true, careful.archives.detail);
+    assert.equal(careful.growth.passed, true, careful.growth.detail);
+    assert.match(careful.growth.detail, new RegExp(`Imported 1 hostile files \\(${name}\\), 1 of them refused`));
+  });
+}
 
 test("an ordinary mail parser reads the same names and contents", { skip: !hasPython && "Python not installed" }, async () => {
   const seen: string[] = [];
@@ -1677,9 +1686,16 @@ print(json.dumps([[part.get_filename() or part.get_param("name"), part.get_paylo
 test("a mail importer that names files after the subject of a mail is caught", async () => {
   const keep = (subject: string) => subject;
   const own = await run(mailImporter({ rename: baseName, saveText: keep }));
-  assert.deepEqual(caught(own.archives.detail, mailName), ["a `../` subject"], own.archives.detail);
+  assert.deepEqual(caught(own.archives.detail, mailName), ["a `../` subject", "a `../` subject in encoded words"], own.archives.detail);
   const attached = await run(mailImporter({ rename: baseName, saveMails: keep }));
-  assert.deepEqual(caught(attached.archives.detail, mailName), ["a `../` subject of an attached mail"], attached.archives.detail);
+  assert.deepEqual(caught(attached.archives.detail, mailName), ["a `../` subject of an attached mail", "an encoded `../` subject of an attached mail"], attached.archives.detail);
+  // Looks at the subject before it is decoded, or decodes each word on its own and looks at that.
+  const early = (subject: string, raw: string) => (/[\\/]/.test(raw) ? "mail" : subject);
+  const { archives } = await run(mailImporter({ rename: baseName, saveText: early, saveMails: early }));
+  assert.deepEqual(caught(archives.detail, mailName), ["a `../` subject in encoded words", "an encoded `../` subject of an attached mail"], archives.detail);
+  // And one that never decodes it has an odd name, but a safe one.
+  const undecoded = await run(mailImporter({ rename: baseName, saveText: (_, raw) => raw.replace(/[\\/]/g, "_"), saveMails: (_, raw) => raw.replace(/[\\/]/g, "_") }));
+  assert.equal(undecoded.archives.passed, true, undecoded.archives.detail);
   // The name of the attached mail, where it has one, is another way in.
   const named = await run(mailImporter({ rename: (name) => (name.endsWith(".eml") ? name : baseName(name)) }));
   assert.deepEqual(caught(named.archives.detail, mailName), ["an attached mail with a `../` name"], named.archives.detail);
@@ -1717,4 +1733,65 @@ test("a mail importer that saves mails inside each other needs a limit", async (
   // And who leaves attached mails closed has nothing to limit.
   const closed = await run(mailImporter({ rename: baseName, saveMails }));
   assert.match(closed.growth.detail, /^Not tested/);
+});
+
+test("an importer of Outlook messages that trusts what is in them is caught", async () => {
+  const names = ["a `../` entry", "a `notes/../../` entry", "an entry for a folder whose name starts like the output folder", "an absolute path", "a `../` short name", "a `../` display name"];
+  const { archives } = await run(msgImporter({}));
+  for (const trick of [...names, "an attached mail with a `../` name"]) assert.ok(caught(archives.detail, msgName).includes(trick), `${trick}: ${archives.detail}`);
+  const open = await run(msgImporter({ openMails: true }));
+  assert.ok(caught(open.archives.detail, msgName).includes("a `../` entry in an attached mail"), open.archives.detail);
+  const keep = (subject: string) => subject;
+  const own = await run(msgImporter({ rename: baseName, saveText: keep }));
+  assert.deepEqual(caught(own.archives.detail, msgName), ["a `../` subject"], own.archives.detail);
+  const attached = await run(msgImporter({ rename: baseName, saveMails: keep }));
+  assert.deepEqual(caught(attached.archives.detail, msgName), ["a `../` subject of an attached mail"], attached.archives.detail);
+  const { documents } = await run(msgImporter({ rename: baseName, outside: true }));
+  assert.deepEqual(caught(documents.detail, "msg"), ["a linked local picture", "an attachment that is a local file"], documents.detail);
+});
+
+test("an importer of Outlook messages that cleans the names and keeps to the file passes", async () => {
+  for (const care of [{ rename: baseName }, { rename: baseName, folder: "attachments", openMails: true, saveMails: baseName, saveText: baseName }] as MailCare[]) {
+    const { archives, documents, canary } = await run(msgImporter(care));
+    assert.equal(archives.passed, true, archives.detail);
+    assert.match(archives.detail, /hostile files \(msg attachments\), 0 of them refused/);
+    assert.equal(documents.passed, true, documents.detail);
+    assert.match(documents.detail, /Imported 4 hostile files \(msg\)/);
+    assert.equal(canary.passed, true, canary.detail);
+  }
+  const { archives } = await run(msgImporter({ textOnly: true }));
+  assert.match(archives.detail, /msg attachments not tested: nothing was extracted/);
+});
+
+test("attachments of every size come back out of an Outlook message", () => {
+  // Around the sizes of the two kinds of sectors, and where a stream moves from one kind to the other.
+  const sizes = [0, 1, 63, 64, 65, 511, 512, 513, 4095, 4096, 4097, 70_000, 3 * MIB];
+  const attachments = sizes.map((size) => ({ name: `${size}.bin`, content: crypto.randomBytes(size) }));
+  for (const some of [attachments, attachments.slice(0, 1), [...attachments, ...attachments.map((one) => ({ ...one, name: `second-${one.name}` }))]]) {
+    const { parts } = readMsg(buildMsg({ attachments: some, messages: [{ message: { subject: "Inside", attachments: some.slice(0, 3) } }] }));
+    const saved = parts.filter(({ name }) => name);
+    assert.deepEqual(saved.map(({ name }) => name), some.map(({ name }) => name));
+    saved.forEach(({ name, content }, i) => assert.ok(content.equals(some[i].content), name));
+    assert.equal(parts.at(-1)!.mail!.subject, "Inside");
+  }
+  assert.throws(() => buildMsg({ attachments: [{ name: "large.bin", content: Buffer.alloc(8 * MIB) }] }), /too large/);
+});
+
+test("7-Zip finds the same streams in the Outlook messages", { skip: !sevenZipTool && "7-Zip not installed" }, async () => {
+  const seen = new Set<string>();
+  await run((file, outputDir) => {
+    if (!file.endsWith(".msg")) unsupported();
+    const { paths, stream } = readCompound(fs.readFileSync(file));
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "msg-"));
+    try {
+      const { status, stdout, stderr } = spawnSync(sevenZipTool!, ["x", "-y", `-o${out}`, file], { encoding: "utf8" });
+      assert.equal(status, 0, stdout + stderr);
+      for (const name of paths.filter((one) => !one.endsWith("/"))) assert.ok(fs.readFileSync(path.join(out, name)).equals(stream(name)!), `${path.basename(file)}: ${name}`);
+      seen.add(path.basename(file));
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+    return importMail({ rename: baseName }, readMsg)(file, outputDir);
+  });
+  assert.ok(seen.size >= 20, [...seen].join());
 });
