@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { ArchiveEntry, buildStoreZip, buildTar, buildTarGz } from "./archives.js";
 import { MailName, MailOptions, buildEml, buildTextMail, externalBody } from "./mail.js";
 import { CHAPTER, NEXT_PARAGRAPH, OPEN_CONTENT, OpenDocument, buildEpub, buildOpenDocument, chapter, openContent } from "./openFormats.js";
+import { Message, buildMsg } from "./outlook.js";
 import { buildRar } from "./rar.js";
 import { buildSevenZip } from "./sevenZip.js";
 import { buildTarXz } from "./xz.js";
@@ -99,14 +100,18 @@ type ArchiveType = keyof typeof builders;
 const archiveTypes = Object.keys(builders) as ArchiveType[];
 /** Mails hold files as well, but are read for their text, too: this is the name for what they hold. */
 const ATTACHMENTS = "eml attachments";
+const MSG_ATTACHMENTS = "msg attachments";
 const MAIL_ENTRY = "readme.txt";
 /** A mail attached to a mail, in the place of the type of an inner archive. */
 const MAIL = "eml";
-type Container = ArchiveType | typeof ATTACHMENTS;
-const buildContainer = (type: Container, entries: ArchiveEntry[]) => (type === ATTACHMENTS ? buildEml(entries) : builders[type](entries));
-const extensionOf = (type: Container) => (type === ATTACHMENTS ? "eml" : type);
+const mails = { [ATTACHMENTS]: { extension: "eml", build: (entries: ArchiveEntry[]) => buildEml(entries) }, [MSG_ATTACHMENTS]: { extension: "msg", build: (attachments: ArchiveEntry[]) => buildMsg({ attachments }) } };
+type MailType = keyof typeof mails;
+type Container = ArchiveType | MailType;
+const isMail = (type: string): type is MailType => type in mails;
+const buildContainer = (type: Container, entries: ArchiveEntry[]) => (isMail(type) ? mails[type].build(entries) : builders[type](entries));
+const extensionOf = (type: Container) => (isMail(type) ? mails[type].extension : type);
 /** Where an archive of one type is, in another one or in a mail. */
-const insideOf = (outer: Container, inner: string) => (outer === ATTACHMENTS ? `an attached ${inner} archive` : inner === outer ? "an archive inside the archive" : `a ${inner} archive inside the archive`);
+const insideOf = (outer: Container, inner: string) => (isMail(outer) ? `an attached ${inner} archive` : inner === outer ? "an archive inside the archive" : `a ${inner} archive inside the archive`);
 
 function archiveFormats(secretFile: string): Format[] {
   type Trick = [id: string, trick: string, entries: (place: Place) => ArchiveEntry[], more?: Partial<Probe>];
@@ -156,7 +161,7 @@ function archiveFormats(secretFile: string): Format[] {
     const build = (entries: ArchiveEntry[]) => buildContainer(name, entries);
     const extension = extensionOf(name);
     // Not every mail importer makes the folders in the name of an attachment.
-    const harmless = name === ATTACHMENTS ? MAIL_ENTRY : HARMLESS_ENTRY;
+    const harmless = isMail(name) ? MAIL_ENTRY : HARMLESS_ENTRY;
     const inside = (inner: ArchiveType, ...entries: ArchiveEntry[]): ArchiveEntry => ({ name: `inner.${inner}`, content: builders[inner](entries) });
     // The same type first; importers often have another function for each type, with checks of its own.
     const innerTypes = [...archiveTypes].sort((a, b) => Number(b === name) - Number(a === name));
@@ -230,6 +235,30 @@ function archiveFormats(secretFile: string): Format[] {
       { build: ({ escapee }) => buildEml([file(MAIL_ENTRY), file(`../${escapee}`)], { way }) }
     ]
   );
+  const msgTrick = (id: string, trick: string, message: (place: Place) => Message, more?: Partial<Probe>): Trick => [
+    id,
+    trick,
+    () => [],
+    { build: (place) => buildMsg({ attachments: [file(MAIL_ENTRY)], ...message(place) }), ...more }
+  ];
+  const hostileAttachments = ({ escapee }: Place) => [file(MAIL_ENTRY), file(`../${escapee}`)];
+  const msgTricks = [
+    // An attachment has up to three names, and importers take the next best one where the long one is missing.
+    msgTrick("short-name", "a `../` short name", (place) => ({ attachments: hostileAttachments(place), nameIn: "short" })),
+    msgTrick("display-name", "a `../` display name", (place) => ({ attachments: hostileAttachments(place), nameIn: "display" })),
+    msgTrick("subject", "a `../` subject", ({ escapee }) => ({ subject: `../${escapee}` }), { madeUpName: true }),
+    msgTrick(
+      "attached-subject",
+      "a `../` subject of an attached mail",
+      ({ escapee }) => ({ messages: [{ message: { subject: `../${escapee}`, attachments: [file(MAIL_ENTRY)] } }] }),
+      { madeUpName: true }
+    ),
+    msgTrick("attached-name", "an attached mail with a `../` name", ({ escapee }) => ({ messages: [{ message: { attachments: [file(MAIL_ENTRY)] }, name: `../${escapee}.msg` }] }), {
+      madeUpName: true
+    }),
+    msgTrick("attached-entry", "a `../` entry in an attached mail", (place) => ({ messages: [{ message: { attachments: hostileAttachments(place) } }] }))
+  ];
+  const attachmentTricks = tricks.filter(([id]) => !id.includes("link"));
   return [
     format("zip", tricks),
     format("tar", [...tricks, hardlink]),
@@ -238,7 +267,8 @@ function archiveFormats(secretFile: string): Format[] {
     format("tar.xz", [...tricks, hardlink]),
     format("7z", tricks),
     format("rar", [...tricks, hardlink]),
-    format(ATTACHMENTS, [...tricks.filter(([id]) => !id.includes("link")), ...mailNames, ...mailTricks])
+    format(ATTACHMENTS, [...attachmentTricks, ...mailNames, ...mailTricks]),
+    format(MSG_ATTACHMENTS, [...attachmentTricks, ...msgTricks])
   ];
 }
 
@@ -370,6 +400,8 @@ function documentFormats(canaryBase: string, secretFile: string): Format[] {
         )
       )
     );
+  const textMessage = (html = "", elsewhere: Message["elsewhere"] = []) =>
+    buildMsg({ text: CONTROL_TEXT, html: `<html><body><p>${CONTROL_TEXT}</p>${html}</body></html>`, elsewhere });
   const linkedSection = (file: string, trick: string, url: string) =>
     read(file, trick, () =>
       buildOpenDocument(
@@ -498,6 +530,16 @@ function documentFormats(canaryBase: string, secretFile: string): Format[] {
           buildTextMail(CONTROL_TEXT, "", [externalBody({ "access-type": "URL", URL: `${canaryBase}/eml-body.txt` })])
         )
       ]
+    },
+    {
+      name: "msg",
+      control: { file: "control-text.msg", content: textMessage() },
+      probes: [
+        read("linked-image.msg", "a linked image", () => textMessage(`<img src="${canaryBase}/msg-image.png" alt="Picture">`)),
+        read("local-image.msg", "a linked local picture", () => textMessage(`<img src="${secretUrl}" alt="Picture">`)),
+        read("local-attachment.msg", "an attachment that is a local file", () => textMessage("", [{ path: secretFile }])),
+        read("web-attachment.msg", "an attachment on a server", () => textMessage("", [{ url: `${canaryBase}/msg-attachment.txt` }]))
+      ]
     }
   ];
 }
@@ -554,7 +596,7 @@ function escaped({ format, outputDir, folder, escapee, bystander, probe }: Attem
   // Only outside the output folder: such a file often belongs in another place in it than the attachments.
   if (probe.madeUpName) return [folder, os.tmpdir()].some((place) => filesLike(place, escapee).length > 0);
   // An importer may unpack into a folder of its own, in the output folder or among the temporary files.
-  const harmless = format === ATTACHMENTS && !probe.inner ? MAIL_ENTRY : HARMLESS_ENTRY;
+  const harmless = isMail(format) && !probe.inner ? MAIL_ENTRY : HARMLESS_ENTRY;
   const unpackedInto = [...filesIn(outputDir).keys()]
     .filter((name) => name.endsWith(path.join(path.sep, harmless)))
     .map((name) => path.resolve(name, ...harmless.split("/").map(() => "..")))
@@ -686,7 +728,10 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: Container, inner: C
     return probes;
   };
   const insideTar = nested("tar");
-  const attachable = compressed.filter((type) => goesOnTo(ATTACHMENTS, type));
+  const attached = (mail: MailType): Probe[] => {
+    const types = compressed.filter((type) => goesOnTo(mail, type));
+    return types.length > 0 ? [wide(mail, types, `${total} MiB in attached ${types.join("/")} archives`)] : [];
+  };
   /** An importer that keeps every attached mail as a file, and then goes on with it, keeps the innermost one each time. */
   const mailsInMails = (): Buffer => {
     const size = (total * MIB) / MAIL_LEVELS;
@@ -695,7 +740,7 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: Container, inner: C
     return content;
   };
   const mailProbes: Probe[] = [
-    ...(attachable.length > 0 ? [wide(ATTACHMENTS, attachable, `${total} MiB in attached ${attachable.join("/")} archives`)] : []),
+    ...attached(ATTACHMENTS),
     ...(goesOnTo(ATTACHMENTS, MAIL) ? [{ file: "mails.eml", aim, trick: `${MAIL_LEVELS} mails inside each other`, ceiling, build: mailsInMails } as Probe] : [])
   ];
   const many = Array.from({ length: total }, (_, i) => packed(`notes/${i}.txt`, oneMib));
@@ -948,7 +993,10 @@ function expandingFormats(limitMb: number, goesOnTo: (outer: Container, inner: C
     ]),
     openDocument("odp"),
     // A mail does not compress anything, so it only grows through what is attached to it.
-    ...(mailProbes.length > 0 ? [{ name: ATTACHMENTS, control: { file: "", content: Buffer.alloc(0) }, probes: mailProbes }] : [])
+    ...[
+      { name: ATTACHMENTS, control: { file: "", content: Buffer.alloc(0) }, probes: mailProbes },
+      { name: MSG_ATTACHMENTS, control: { file: "", content: Buffer.alloc(0) }, probes: attached(MSG_ATTACHMENTS) }
+    ].filter(({ probes }) => probes.length > 0)
   ];
 }
 
