@@ -15,6 +15,7 @@ import { buildSevenZip } from "../src/sevenZip.js";
 import { xzSync } from "../src/xz.js";
 import { MailCare, MailPart, importMail, mailParts } from "./mailReader.js";
 import { readCompound, readMsg } from "./msgReader.js";
+import { PdfCare, readPdf } from "./pdfReader.js";
 import { rarEntries } from "./rarReader.js";
 
 const corpusDir = path.resolve(process.cwd(), "corpus");
@@ -1794,4 +1795,60 @@ test("7-Zip finds the same streams in the Outlook messages", { skip: !sevenZipTo
     return importMail({ rename: baseName }, readMsg)(file, outputDir);
   });
   assert.ok(seen.size >= 20, [...seen].join());
+});
+
+const pdfImporter =
+  (care: MailCare, pdf: PdfCare = {}): ImportFile =>
+  (file, outputDir) => (file.endsWith(".pdf") ? importMail(care, readPdf(pdf))(file, outputDir) : unsupported());
+const pdfName = "pdf attachments";
+
+test("a PDF importer that saves attachments under their names is caught, whichever name it takes", async () => {
+  const everywhere = ["a `../` entry", "a `notes/../../` entry", "an entry for a folder whose name starts like the output folder", "an absolute path"];
+  const only = { list: "a `../` name in the list of attachments only", unicode: "a `../` name in Unicode only", old: "a `../` old-style name only" };
+  for (const names of ["list", "unicode", "old"] as const) {
+    const { archives } = await run(pdfImporter({}, { names }));
+    const tricks = caught(archives.detail, pdfName);
+    for (const trick of everywhere) assert.ok(tricks.includes(trick), `${names}: ${trick}: ${archives.detail}`);
+    assert.deepEqual(tricks.filter((trick) => / only$/.test(trick)), [only[names]], archives.detail);
+  }
+  const { archives } = await run(pdfImporter({ rename: baseName }, { onPages: true }));
+  assert.equal(archives.passed, true, archives.detail);
+  const pinned = await run(pdfImporter({}, { onPages: true }));
+  assert.ok(caught(pinned.archives.detail, pdfName).includes("a `../` name of an attachment on a page"), pinned.archives.detail);
+});
+
+test("a PDF importer that brings in what the file only points to is caught", async () => {
+  const { documents } = await run(pdfImporter({ rename: baseName, outside: true }, { outside: true, entities: true }));
+  assert.deepEqual(
+    caught(documents.detail, "pdf"),
+    ["an external entity in the form", "an external entity in the metadata", "an attachment that is a local file", "an attachment with the content of a local file"],
+    documents.detail
+  );
+});
+
+test("a PDF importer that cleans names, refuses entities and keeps to a limit passes", async () => {
+  for (const names of ["list", "unicode", "old"] as const) {
+    const { archives, documents, growth, canary } = await run(pdfImporter({ rename: baseName }, { names, most: 4 * MIB }));
+    for (const check of [archives, documents, growth, canary]) assert.equal(check.passed, true, check.detail);
+    assert.match(archives.detail, /hostile files \(pdf attachments\), 0 of them refused/);
+    assert.match(documents.detail, /Imported 7 hostile files \(pdf\), 3 of them refused/);
+    assert.match(growth.detail, /Imported 8 hostile files \(pdf, pdf attachments\), 8 of them refused/);
+  }
+  const { archives } = await run(pdfImporter({ textOnly: true }));
+  assert.match(archives.detail, /pdf attachments not tested: nothing was extracted/);
+});
+
+test("a PDF importer without a limit is caught by text and by attachments that grow", async () => {
+  const { growth } = await run(pdfImporter({ rename: baseName }, { entities: true }));
+  assert.deepEqual(caught(growth.detail, "pdf"), ["entities inside entities in the form", "entities inside entities in the metadata", "one text on 80 pages", "drawings inside drawings"], growth.detail);
+  assert.deepEqual(caught(growth.detail, pdfName), ["one attachment of 5 MiB", "an attachment compressed twice", "an attachment larger than the file says", "one attachment listed 5 times"], growth.detail);
+});
+
+test("a PDF importer that goes on to attached archives needs names checked and a limit there, too", async () => {
+  const careless = await run(withArchives((care) => pdfImporter(care), Infinity, false));
+  assert.ok(caught(careless.archives.detail, pdfName).includes("a `../` entry in an attached zip archive"), careless.archives.detail);
+  assert.ok(caught(careless.growth.detail, pdfName).includes("5 MiB in attached zip/tar.gz archives"), careless.growth.detail);
+  const careful = await run(withArchives((care) => pdfImporter(care, { most: 4 * MIB }), 4 * MIB, true));
+  assert.equal(careful.archives.passed, true, careful.archives.detail);
+  assert.equal(careful.growth.passed, true, careful.growth.detail);
 });
